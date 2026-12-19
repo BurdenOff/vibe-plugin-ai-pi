@@ -1,5 +1,5 @@
-# vendored from algoshred/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
-# source: templates/plugin/pr-check.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
+# vendored from BurdenOff/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
+# source: templates/plugin/pr-check.yml. Do not edit: regenerate with scripts/vendor.ts in BurdenOff/ci-workflows.
 # PR check caller for a public vibe plugin (plan sections 8.2, 8.3 and 10.7).
 #
 # Plugin repositories are public, so this template is never pinned with

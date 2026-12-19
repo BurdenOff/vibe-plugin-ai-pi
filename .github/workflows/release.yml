@@ -1,5 +1,5 @@
-# vendored from algoshred/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
-# source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
+# vendored from BurdenOff/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
+# source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in BurdenOff/ci-workflows.
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
 # Every push to main publishes the next free CalVer (YYYY.MDD.PATCH) of the
@@ -19,13 +19,13 @@
 # npm token is passed and the calling job grants `id-token: write`. npm adds
 # provenance by itself when the repository is public and skips it when it is
 # private, so no provenance input is passed either. npm checks the name of
-# THIS file, so the package trusts Algoshred/<repository> + release.yml,
+# THIS file, so the package trusts BurdenOff/<repository> + release.yml,
 # registered once with
-#   npm trust github @vibecontrols/<repository> --file release.yml --repo Algoshred/<repository> --allow-publish --yes
+#   npm trust github @vibecontrols/<repository> --file release.yml --repo BurdenOff/<repository> --allow-publish --yes
 # Renaming this file or publishing from another workflow breaks publishing
 # until the registration is changed on npmjs.com, and a registration expires
 # unless a publish from this file succeeds within two days. Keep package.json
-# "repository" at git+https://github.com/Algoshred/<repository>.git.
+# "repository" at git+https://github.com/BurdenOff/<repository>.git.
 #
 # Rollback only: if trusted publishing has to be switched off for a plugin,
 # add `auth-mode: token` under `with:` and pass the repository secret as
