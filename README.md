@@ -31,8 +31,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 ## More
 
 - npm: <https://www.npmjs.com/package/@vibecontrols/vibe-plugin-ai-pi>
-- Source: <https://github.com/algoshred/vibe-plugin-ai-pi>
-- Plugin contract / SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
+- Source: <https://github.com/BurdenOff/vibe-plugin-ai-pi>
+- Plugin contract / SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
 - Plugin catalogue: <https://vibecontrols.com/plugins/ai-pi>
 
 <!-- VIBECONTROLS_OSS_BODY_END -->
@@ -47,8 +47,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 
 - Website: <https://vibecontrols.com>
 - Documentation: <https://docs.vibecontrols.com>
-- Plugin SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
-- All plugins: <https://github.com/algoshred?q=vibe-plugin-&type=all>
+- Plugin SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
+- All plugins: <https://github.com/BurdenOff?q=vibe-plugin-&type=all>
 
 ## Credits
 
