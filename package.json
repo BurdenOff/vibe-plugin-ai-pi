@@ -22,11 +22,11 @@
     "audit": "bun audit --audit-level=high"
   },
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.601.1",
+    "@vibecontrols/plugin-sdk": "2026.1219.1",
     "elysia": "^1.4.29"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1107.14",
+    "@burdenoff/toolchain": "2026.1217.1",
     "@types/bun": "^1.4.4",
     "eslint": "^9.39.5",
     "knip": "^6.44.1",
