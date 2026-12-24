@@ -3,17 +3,13 @@
 # was about a quarter of the org's Actions minutes. Security updates are not
 # affected by this schedule. Comment "@dependabot rebase" on a PR to refresh it.
 version: 2
-registries:
-  burdenoff-npmjs:
-    type: "npm-registry"
-    url: "https://registry.npmjs.org"
-    token: "${{secrets.NPM_READ_TOKEN}}"
-    replaces-base: true
+# No private registry: this repository is public and every package it depends on
+# is public on npmjs.org. The organisation's Dependabot NPM_READ_TOKEN is only
+# visible to private repositories, so referencing it here failed every bun
+# update run with "Secret Not Found" (BOFF-32810).
 updates:
   - package-ecosystem: "bun"
     directory: "/"
-    registries:
-      - burdenoff-npmjs
     schedule:
       interval: "monthly"
       time: "04:00"
