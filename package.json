@@ -28,7 +28,7 @@
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1107.14",
     "@types/bun": "^1.4.4",
-    "eslint": "^9.39.5",
+    "eslint": "^10.17.0",
     "knip": "^6.44.1",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
