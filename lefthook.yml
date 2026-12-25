@@ -7,6 +7,11 @@
 # are unchanged since the last passing run.
 
 # >>> boff managed (do not edit)
+pre-commit:
+  commands:
+    boff-staged:
+      run: ./node_modules/.bin/boff staged
+
 pre-push:
   commands:
     sanity:
