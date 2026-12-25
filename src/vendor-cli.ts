@@ -322,7 +322,9 @@ export interface CliErrorHint {
 
 /** Strip colour codes so error text reads cleanly in the app. */
 const ANSI_PATTERN = new RegExp(
-  `${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`,
+  // CSI sequences (colours, cursor moves) and two-byte escapes such as
+  // ESC 7 / ESC 8 (save and restore the cursor).
+  `${String.fromCharCode(27)}(?:\\[[0-9;?]*[ -/]*[@-~]|[0-_])`,
   "g",
 );
 export function stripAnsi(text: string): string {

@@ -302,5 +302,6 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
       }),
     ).toBe("X exited with code unknown.");
     expect(stripAnsi("\u001b[1mA\u001b[0m")).toBe("A");
+    expect(stripAnsi("\u001b7\u001b[1A\u001b[0GB\u001b8\u001b[?25h")).toBe("B");
   });
 });
