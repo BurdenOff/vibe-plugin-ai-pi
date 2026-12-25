@@ -1,19 +1,27 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  bunBinary,
   clearVersionCache,
   cliFailureMessage,
+  cliLaunch,
   cliVersion,
+  commandVersion,
   defaultRunner,
   extraBinDirs,
   FAILED_VERSION_TTL_MS,
   hostEnv,
   installNpmCli,
   nodeMajor,
+  nodeScriptOf,
+  nodeVersion,
   parseVersion,
   prereqInstallResult,
   resolveCli,
   runCliPrompt,
+  shortVersion,
   stripAnsi,
   type RunResult,
   type VendorCliEnv,
@@ -399,5 +407,120 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
     ).toBe("X could not be run.");
     expect(stripAnsi("\u001b[1mA\u001b[0m")).toBe("A");
     expect(stripAnsi("\u001b7\u001b[1A\u001b[0GB\u001b8\u001b[?25h")).toBe("B");
+  });
+});
+
+describe("cliLaunch: Node.js scripts on the agent's Bun", () => {
+  const SCRIPT = "/home/u/.bun/install/global/node_modules/x/cli.js";
+  const BIN = "/home/u/.bun/bin/x";
+  const BUN = "/home/u/.bun/bin/bun";
+  function scriptHost(
+    node: string | null,
+    overrides: Partial<VendorCliEnv> = {},
+    shebang = "#!/usr/bin/env node\n",
+  ) {
+    return fakeHost(
+      [BIN, BUN, ...(node ? ["/usr/bin/node"] : [])],
+      (cmd) =>
+        cmd[0] === "/usr/bin/node"
+          ? { exitCode: 0, stdout: `${node}\n`, stderr: "" }
+          : { exitCode: 0, stdout: "x 1.2.3\n", stderr: "" },
+      {
+        realPath: (p) => (p === BIN ? SCRIPT : p),
+        readHead: (p) => (p === SCRIPT ? `${shebang}console.log(1)` : null),
+        ...overrides,
+      },
+    );
+  }
+
+  it("runs the script on Bun when Node.js is missing", async () => {
+    const launch = await cliLaunch("x", scriptHost(null));
+    expect(launch).toEqual({ argv: [BUN, SCRIPT], viaBun: true });
+  });
+
+  it("runs the script on Bun when Node.js is older than needed", async () => {
+    expect(
+      (await cliLaunch("x", scriptHost("v18.19.1"), { minNode: [20, 0] }))
+        ?.viaBun,
+    ).toBe(true);
+    expect(
+      (await cliLaunch("x", scriptHost("v22.12.0"), { minNode: [22, 19] }))
+        ?.viaBun,
+    ).toBe(true);
+  });
+
+  it("runs the CLI as it is when Node.js is new enough", async () => {
+    expect(
+      await cliLaunch("x", scriptHost("v22.19.0"), { minNode: [22, 19] }),
+    ).toEqual({ argv: [BIN], viaBun: false });
+    expect(
+      await cliLaunch("x", scriptHost("v24.1.0"), { minNode: [22, 19] }),
+    ).toEqual({ argv: [BIN], viaBun: false });
+  });
+
+  it("runs native binaries, Windows shims and Bun-less hosts as they are", async () => {
+    expect(
+      await cliLaunch("x", scriptHost(null, {}, "\u007fELF\u0002\u0001")),
+    ).toEqual({ argv: [BIN], viaBun: false });
+    expect(
+      (await cliLaunch("x", scriptHost(null, { platform: "win32" })))?.viaBun,
+    ).toBe(false);
+    const noBun = fakeHost([BIN], undefined, {
+      realPath: () => SCRIPT,
+      readHead: () => "#!/usr/bin/env node\n",
+    });
+    expect(await cliLaunch("x", noBun)).toEqual({ argv: [BIN], viaBun: false });
+    expect(await cliLaunch("missing", scriptHost(null))).toBeNull();
+  });
+
+  it("uses the agent's own Bun when bun is not on PATH", () => {
+    expect(bunBinary(fakeHost([], undefined, { execPath: "/opt/bun" }))).toBe(
+      "/opt/bun",
+    );
+    expect(bunBinary(fakeHost([]))).toBeNull();
+  });
+
+  it("detects node shebangs only", () => {
+    const h = (head: string) =>
+      fakeHost([], undefined, { readHead: () => head });
+    expect(nodeScriptOf("/b/x", h("#!/usr/bin/env node\n"))).toBe("/b/x");
+    expect(nodeScriptOf("/b/x", h("#!/usr/local/bin/node --flag\n"))).toBe(
+      "/b/x",
+    );
+    expect(nodeScriptOf("/b/x", h("#!/bin/sh\nnode x.js\n"))).toBeNull();
+    expect(nodeScriptOf("/b/x", h("#!/usr/bin/env nodemon\n"))).toBeNull();
+    expect(nodeScriptOf("/b/x", fakeHost([]))).toBeNull();
+  });
+
+  it("reads Node.js versions and short CLI versions", async () => {
+    expect(await nodeVersion(scriptHost("v22.19.0"))).toEqual([22, 19]);
+    expect(await nodeVersion(scriptHost(null))).toBeNull();
+    expect(shortVersion("crush version v1.2.1")).toBe("1.2.1");
+    expect(shortVersion("GitHub Copilot CLI 1.0.129.")).toBe("1.0.129");
+    expect(shortVersion("dev build")).toBe("dev build");
+  });
+
+  it("checks the version through the launch command", async () => {
+    const h = scriptHost(null);
+    expect(await commandVersion([BUN, SCRIPT], h)).toBe("x 1.2.3");
+    expect(h.calls).toContainEqual([BUN, SCRIPT, "--version"]);
+    expect(await commandVersion([], h)).toBeNull();
+  });
+});
+
+describe("hostEnv file helpers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vendor-cli-head-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("follows bin symlinks and reads only the #! line", () => {
+    const script = join(dir, "cli.js");
+    writeFileSync(script, `#!/usr/bin/env node\n${"x".repeat(10_000)}`);
+    const link = join(dir, "cli");
+    symlinkSync(script, link);
+    const host = hostEnv();
+    expect(nodeScriptOf(link, host)).toBe(host.realPath?.(script) ?? script);
+    expect((host.readHead?.(script) ?? "").length).toBeLessThanOrEqual(256);
+    expect(host.readHead?.(join(dir, "missing"))).toBeNull();
+    expect(host.realPath?.(join(dir, "missing"))).toBe(join(dir, "missing"));
   });
 });
