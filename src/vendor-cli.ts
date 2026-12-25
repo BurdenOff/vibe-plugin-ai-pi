@@ -267,14 +267,14 @@ export interface CliPromptResult {
   timedOut: boolean;
 }
 
+/** How long a timed-out CLI gets to exit after SIGTERM before SIGKILL. */
+export const KILL_GRACE_MS = 5_000;
+
 /**
  * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
  * question (sign-in, "open the browser?") gets end-of-input instead of
  * waiting until the timeout; a run that still hangs is stopped and reported.
  */
-/** How long a timed-out CLI gets to exit after SIGTERM before SIGKILL. */
-export const KILL_GRACE_MS = 5_000;
-
 export async function runCliPrompt(
   cmd: string[],
   opts: {
