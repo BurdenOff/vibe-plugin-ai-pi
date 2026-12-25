@@ -13,6 +13,11 @@
  * - npm 11 and Bun skip install scripts of global packages unless they are
  *   trusted, so CLIs that download their binary in `postinstall` were left
  *   without one.
+ * - CLIs published as Node.js scripts (`#!/usr/bin/env node`) failed with
+ *   "/usr/bin/env: 'node': No such file or directory" on Linux and macOS
+ *   machines without Node.js, and some crashed on an old one, although the
+ *   agent's own Bun runs them. `cliLaunch` runs such a script on Bun in that
+ *   case. On Windows Bun's global shim already does this by itself.
  *
  * The plugins run inside the agent process, so nothing here may block its
  * event loop: every command runs through an async runner, and the result of
@@ -22,7 +27,15 @@
  * touching the machine.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 
@@ -56,6 +69,10 @@ export interface VendorCliEnv {
   mtimeMs?: (path: string) => number | null;
   /** Text of a small config file, or null when it is missing or unreadable. */
   readText?: (path: string) => string | null;
+  /** The first bytes of a file (its `#!` line), or null when unreadable. */
+  readHead?: (path: string) => string | null;
+  /** The file a symlink points at, or the path itself. */
+  realPath?: (path: string) => string;
 }
 
 /** How long output may keep flowing after the process itself has exited. */
@@ -173,6 +190,31 @@ function readTextFile(path: string): string | null {
   }
 }
 
+/** Enough bytes for any `#!` line, without reading a large bundle. */
+const HEAD_BYTES = 256;
+
+function readFileHead(path: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const buf = Buffer.alloc(HEAD_BYTES);
+    const n = readSync(fd, buf, 0, HEAD_BYTES, 0);
+    return buf.subarray(0, n).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function resolveRealPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 export function hostEnv(): VendorCliEnv {
   return {
     platform: process.platform,
@@ -185,6 +227,8 @@ export function hostEnv(): VendorCliEnv {
     execPath: process.execPath,
     mtimeMs: fileMtimeMs,
     readText: readTextFile,
+    readHead: readFileHead,
+    realPath: resolveRealPath,
   };
 }
 
@@ -254,12 +298,12 @@ export function clearVersionCache(): void {
 }
 
 async function runVersion(
-  bin: string,
+  launch: string[],
   args: string[],
   host: VendorCliEnv,
   timeoutMs: number,
 ): Promise<string | null> {
-  const res = await host.run([bin, ...args], { timeoutMs });
+  const res = await host.run([...launch, ...args], { timeoutMs });
   if (res.exitCode !== 0) return null;
   const line = (res.stdout.trim() || res.stderr.trim()).split("\n")[0] ?? "";
   return line.trim() || "installed";
@@ -278,9 +322,24 @@ export async function cliVersion(
 ): Promise<string | null> {
   const bin = resolveCli(command, host);
   if (!bin) return null;
-  const mtimeMs = host.mtimeMs?.(bin) ?? null;
-  if (mtimeMs === null) return runVersion(bin, args, host, timeoutMs);
-  const key = `${bin}\u0000${args.join("\u0000")}`;
+  return commandVersion([bin], host, args, timeoutMs);
+}
+
+/**
+ * Like `cliVersion`, for a launch command from `cliLaunch` (for example
+ * `[bun, script]`). The cache follows the last part, the file that runs.
+ */
+export async function commandVersion(
+  launch: string[],
+  host: VendorCliEnv = hostEnv(),
+  args: string[] = ["--version"],
+  timeoutMs = 8000,
+): Promise<string | null> {
+  const file = launch[launch.length - 1];
+  if (!file) return null;
+  const mtimeMs = host.mtimeMs?.(file) ?? null;
+  if (mtimeMs === null) return runVersion(launch, args, host, timeoutMs);
+  const key = `${launch.join("\u0000")}\u0000\u0000${args.join("\u0000")}`;
   const cached = versionCache.get(key);
   if (cached && cached.mtimeMs === mtimeMs) {
     const value = await cached.value;
@@ -290,7 +349,7 @@ export async function cliVersion(
   const entry: VersionCacheEntry = {
     mtimeMs,
     at: Date.now(),
-    value: runVersion(bin, args, host, timeoutMs),
+    value: runVersion(launch, args, host, timeoutMs),
   };
   versionCache.set(key, entry);
   return entry.value;
@@ -305,12 +364,82 @@ export async function nodeMajor(
   return m ? Number(m[1]) : null;
 }
 
+/** `[major, minor]` of the Node.js on PATH, or null when there is none. */
+export async function nodeVersion(
+  host: VendorCliEnv = hostEnv(),
+): Promise<[number, number] | null> {
+  const m = /v?(\d+)\.(\d+)/.exec((await cliVersion("node", host)) ?? "");
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** The agent's Bun: `bun` on PATH, else the running executable if it is Bun. */
+export function bunBinary(host: VendorCliEnv = hostEnv()): string | null {
+  return (
+    resolveCli("bun", host) ??
+    (/^bun(\.exe)?$/i.test(basename(host.execPath)) ? host.execPath : null)
+  );
+}
+
+/**
+ * The script behind a CLI when it is a Node.js script (`#!` line that runs
+ * `node`), following the symlink Bun and npm put in their bin folder.
+ */
+export function nodeScriptOf(
+  bin: string,
+  host: VendorCliEnv = hostEnv(),
+): string | null {
+  const real = host.realPath ? host.realPath(bin) : bin;
+  const head = host.readHead?.(real) ?? null;
+  const firstLine = head?.split("\n")[0] ?? "";
+  return /^#!.*\bnode(\s|$)/.test(firstLine) ? real : null;
+}
+
+export interface CliLaunch {
+  /** The command to run, before the CLI's own arguments. */
+  argv: string[];
+  /** True when a Node.js script runs on the agent's Bun. */
+  viaBun: boolean;
+}
+
+/**
+ * How to run an installed CLI, or null when it is not installed. A CLI that
+ * is a Node.js script runs on the agent's Bun when Node.js is missing or
+ * older than `minNode` (`[major, minor]`), on Linux and macOS. On Windows the
+ * shim Bun installs does that already, so the CLI runs as it is.
+ */
+export async function cliLaunch(
+  command: string,
+  host: VendorCliEnv = hostEnv(),
+  options: { minNode?: [number, number] } = {},
+): Promise<CliLaunch | null> {
+  const bin = resolveCli(command, host);
+  if (!bin) return null;
+  const direct = { argv: [bin], viaBun: false };
+  if (host.platform === "win32") return direct;
+  const script = nodeScriptOf(bin, host);
+  if (!script) return direct;
+  const node = await nodeVersion(host);
+  const [minMajor, minMinor] = options.minNode ?? [0, 0];
+  const nodeOk =
+    node !== null &&
+    (node[0] > minMajor || (node[0] === minMajor && node[1] >= minMinor));
+  if (nodeOk) return direct;
+  const bun = bunBinary(host);
+  return bun ? { argv: [bun, script], viaBun: true } : direct;
+}
+
 /** Parse the first `major.minor.patch` in a version string. */
 export function parseVersion(
   text: string | null | undefined,
 ): [number, number, number] | null {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(text ?? "");
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** `1.2.1` out of "crush version v1.2.1", else the text as it is. */
+export function shortVersion(text: string): string {
+  const v = parseVersion(text);
+  return v ? v.join(".") : text;
 }
 
 export interface InstallOutcome {
@@ -342,9 +471,7 @@ export async function installNpmCli(
   const failures: string[] = [];
 
   // The agent runs on Bun: use it when no `bun` is on PATH.
-  const bun =
-    resolveCli("bun", host) ??
-    (/^bun(\.exe)?$/i.test(basename(host.execPath)) ? host.execPath : null);
+  const bun = bunBinary(host);
   if (bun) {
     const cmd = [bun, "add", "-g", ...(trust.length ? ["--trust"] : []), pkg];
     const res = await host.run(cmd, { timeoutMs });

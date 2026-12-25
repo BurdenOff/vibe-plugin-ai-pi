@@ -92,6 +92,27 @@ describe("pi readiness", () => {
     });
   });
 
+  it("runs the npm package's Node.js script on the agent's Bun without Node.js", async () => {
+    const script =
+      "/home/u/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+    const calls: string[][] = [];
+    const ready = await providerReadiness({
+      ...host("1.11.0"),
+      exists: (p) => p === BIN || p === "/usr/bin/bun",
+      realPath: (p) => (p === BIN ? script : p),
+      readHead: (p) => (p === script ? "#!/usr/bin/env node\n" : null),
+      run: (cmd) => {
+        calls.push(cmd);
+        return { exitCode: 0, stdout: "1.11.0\n", stderr: "" };
+      },
+    });
+    expect(ready).toMatchObject({ installed: true, ready: true });
+    expect(ready.message).toBe(
+      "Pi 1.11.0 (runs on the agent's Bun: Node.js 22.19 or newer was not found)",
+    );
+    expect(calls).toContainEqual(["/usr/bin/bun", script, "--version"]);
+  });
+
   it("names the install step when the CLI is missing or broken", async () => {
     const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
