@@ -16,7 +16,7 @@
     "sanity": "boff sanity",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
-    "lint": "eslint .",
+    "lint": "bun lint",
     "test": "bun test",
     "sanity:force": "boff sanity --force",
     "audit": "bun audit --audit-level=high"
@@ -26,10 +26,10 @@
     "elysia": "^1.4.29"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1107.14",
-    "@types/bun": "^1.4.4",
+    "@burdenoff/toolchain": "2026.1224.6",
+    "@types/bun": "^1.5.0",
     "eslint": "^9.39.5",
-    "knip": "^6.44.1",
+    "knip": "^6.49.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
   },
@@ -83,7 +83,7 @@
     "url": "https://github.com/tvvignesh"
   },
   "homepage": "https://vibecontrols.com",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "boff": {
     "type": "plugin",
     "sanity": {
