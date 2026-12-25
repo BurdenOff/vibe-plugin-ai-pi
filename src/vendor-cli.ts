@@ -70,7 +70,9 @@ export function hostEnv(): VendorCliEnv {
   return {
     platform: process.platform,
     env: process.env,
-    home: homedir(),
+    // HOME first: Bun's os.homedir() reads the passwd entry, so an agent
+    // started with a different HOME would look in the wrong place.
+    home: process.env.HOME || process.env.USERPROFILE || homedir(),
     exists: existsSync,
     run: defaultRunner,
     execPath: process.execPath,
