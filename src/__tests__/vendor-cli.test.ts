@@ -1,0 +1,403 @@
+import { describe, expect, it } from "bun:test";
+import { join } from "node:path";
+import {
+  clearVersionCache,
+  cliFailureMessage,
+  cliVersion,
+  defaultRunner,
+  extraBinDirs,
+  FAILED_VERSION_TTL_MS,
+  hostEnv,
+  installNpmCli,
+  nodeMajor,
+  parseVersion,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  stripAnsi,
+  type RunResult,
+  type VendorCliEnv,
+} from "../vendor-cli.js";
+
+function fakeHost(
+  files: string[],
+  run: (cmd: string[]) => RunResult = () => ({
+    exitCode: 0,
+    stdout: "",
+    stderr: "",
+  }),
+  overrides: Partial<VendorCliEnv> = {},
+): VendorCliEnv & { calls: string[][] } {
+  const calls: string[][] = [];
+  const set = new Set(files);
+  return {
+    platform: "linux",
+    env: { PATH: "/usr/bin" },
+    home: "/home/u",
+    exists: (p) => set.has(p),
+    execPath: "/opt/agent/vibe",
+    ...overrides,
+    run: (cmd) => {
+      calls.push(cmd);
+      return run(cmd);
+    },
+    calls,
+  };
+}
+
+describe("resolveCli", () => {
+  it("finds a CLI on PATH, then in the extra bin folders", () => {
+    expect(resolveCli("gh", fakeHost(["/usr/bin/gh"]))).toBe("/usr/bin/gh");
+    expect(resolveCli("amp", fakeHost(["/home/u/.bun/bin/amp"]))).toBe(
+      "/home/u/.bun/bin/amp",
+    );
+    expect(resolveCli("amp", fakeHost([]))).toBeNull();
+    expect(
+      resolveCli(
+        "goose",
+        fakeHost([
+          join("/home/u", ".boff", "vibecontrols", "tools", "goose", "goose"),
+        ]),
+      ),
+    ).toBe(join("/home/u", ".boff", "vibecontrols", "tools", "goose", "goose"));
+  });
+
+  it("uses BUN_INSTALL and Windows extensions and folders", () => {
+    const win = fakeHost(
+      [join("C:/Users/u/AppData/Roaming", "npm", "amp.cmd")],
+      undefined,
+      {
+        platform: "win32",
+        env: {
+          Path: "C:/Windows",
+          APPDATA: "C:/Users/u/AppData/Roaming",
+          LOCALAPPDATA: "C:/L",
+        },
+      },
+    );
+    expect(resolveCli("amp", win)).toBe(
+      join("C:/Users/u/AppData/Roaming", "npm", "amp.cmd"),
+    );
+    expect(extraBinDirs(win)).toContain(join("C:/L", "Programs", "bin"));
+    const custom = fakeHost([], undefined, {
+      env: { PATH: "", BUN_INSTALL: "/b" },
+    });
+    expect(extraBinDirs(custom)[0]).toBe(join("/b", "bin"));
+    expect(extraBinDirs(custom)).toContain("/opt/homebrew/bin");
+  });
+});
+
+describe("cliVersion / nodeMajor / parseVersion", () => {
+  it("returns the first output line, or null when missing or failing", async () => {
+    const host = fakeHost(["/usr/bin/tool"], () => ({
+      exitCode: 0,
+      stdout: "tool 1.2.3\nextra",
+      stderr: "",
+    }));
+    expect(await cliVersion("tool", host)).toBe("tool 1.2.3");
+    expect(await cliVersion("missing", host)).toBeNull();
+    const failing = fakeHost(["/usr/bin/tool"], () => ({
+      exitCode: 1,
+      stdout: "",
+      stderr: "x",
+    }));
+    expect(await cliVersion("tool", failing)).toBeNull();
+    const silent = fakeHost(["/usr/bin/tool"], () => ({
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+    }));
+    expect(await cliVersion("tool", silent)).toBe("installed");
+  });
+
+  it("reads the Node major version", async () => {
+    const host = fakeHost(["/usr/bin/node"], () => ({
+      exitCode: 0,
+      stdout: "v18.19.1\n",
+      stderr: "",
+    }));
+    expect(await nodeMajor(host)).toBe(18);
+    expect(await nodeMajor(fakeHost([]))).toBeNull();
+  });
+
+  it("parses versions", () => {
+    expect(parseVersion("opencode v1.19.6")).toEqual([1, 19, 6]);
+    expect(parseVersion("none")).toBeNull();
+    expect(parseVersion(null)).toBeNull();
+  });
+});
+
+describe("installNpmCli", () => {
+  it("installs with bun first and trusts install scripts when asked", async () => {
+    const host = fakeHost(["/usr/bin/bun", "/usr/bin/npm"]);
+    const out = await installNpmCli("@ampcode/cli", {
+      trust: ["@ampcode/cli"],
+      host,
+    });
+    expect(out.ok).toBe(true);
+    expect(host.calls[0]).toEqual([
+      "/usr/bin/bun",
+      "add",
+      "-g",
+      "--trust",
+      "@ampcode/cli",
+    ]);
+  });
+
+  it("uses the agent's own Bun when bun is not on PATH", async () => {
+    const host = fakeHost([], undefined, { execPath: "/opt/bun/bun" });
+    expect((await installNpmCli("x", { host })).ok).toBe(true);
+    expect(host.calls[0]?.[0]).toBe("/opt/bun/bun");
+  });
+
+  it("falls back to npm with allowed scripts, then to a user prefix on EACCES", async () => {
+    const host = fakeHost(["/usr/bin/bun", "/usr/bin/npm"], (cmd) => {
+      if (cmd[0] === "/usr/bin/bun")
+        return { exitCode: 1, stdout: "", stderr: "bun broke" };
+      if (cmd.includes("--prefix"))
+        return { exitCode: 0, stdout: "", stderr: "" };
+      return { exitCode: 243, stdout: "", stderr: "npm error code EACCES" };
+    });
+    const out = await installNpmCli("opencode-ai", {
+      trust: ["opencode-ai"],
+      host,
+    });
+    expect(out.ok).toBe(true);
+    expect(host.calls[1]).toEqual([
+      "/usr/bin/npm",
+      "install",
+      "-g",
+      "--allow-scripts=opencode-ai",
+      "opencode-ai",
+    ]);
+    expect(host.calls[2]).toContain("--prefix");
+    expect(out.message).toContain("/home/u/.npm-global");
+  });
+
+  it("reports every failure and the manual command", async () => {
+    const host = fakeHost(["/usr/bin/bun", "/usr/bin/npm"], (cmd) =>
+      cmd.includes("--prefix")
+        ? { exitCode: 1, stdout: "", stderr: "still no" }
+        : cmd[0] === "/usr/bin/npm"
+          ? { exitCode: 1, stdout: "E404 not found", stderr: "" }
+          : { exitCode: 1, stdout: "", stderr: "" },
+    );
+    const out = await installNpmCli("pkg", { host });
+    expect(out.ok).toBe(false);
+    expect(out.message).toContain("bun: exit 1");
+    expect(out.message).toContain("npm: E404 not found");
+    expect(out.manual).toContain("npm install -g pkg");
+
+    const eacces = fakeHost(["/usr/bin/npm"], (cmd) =>
+      cmd.includes("--prefix")
+        ? { exitCode: 1, stdout: "", stderr: "" }
+        : { exitCode: 1, stdout: "", stderr: "EACCES" },
+    );
+    expect((await installNpmCli("pkg", { host: eacces })).message).toContain(
+      "npm: exit 1",
+    );
+  });
+
+  it("says what to install when neither bun nor npm exists", async () => {
+    const out = await installNpmCli("pkg", { host: fakeHost([]) });
+    expect(out.ok).toBe(false);
+    expect(out.message).toContain("Neither bun nor npm");
+  });
+});
+
+describe("cliVersion cache", () => {
+  it("caches a working answer per binary until the file changes", async () => {
+    clearVersionCache();
+    let mtime = 1;
+    let runs = 0;
+    const host = fakeHost(
+      ["/usr/bin/tool"],
+      () => {
+        runs += 1;
+        return { exitCode: 0, stdout: `tool ${runs}.0.0`, stderr: "" };
+      },
+      { mtimeMs: () => mtime },
+    );
+    const [a, b] = await Promise.all([
+      cliVersion("tool", host),
+      cliVersion("tool", host),
+    ]);
+    expect(a).toBe("tool 1.0.0");
+    expect(b).toBe("tool 1.0.0");
+    expect(await cliVersion("tool", host)).toBe("tool 1.0.0");
+    expect(runs).toBe(1);
+    mtime = 2;
+    expect(await cliVersion("tool", host)).toBe("tool 2.0.0");
+    expect(runs).toBe(2);
+    clearVersionCache();
+  });
+
+  it("retries a failed check only after the failure TTL", async () => {
+    clearVersionCache();
+    let runs = 0;
+    const host = fakeHost(
+      ["/usr/bin/tool"],
+      () => {
+        runs += 1;
+        return { exitCode: 1, stdout: "", stderr: "broken" };
+      },
+      { mtimeMs: () => 5 },
+    );
+    expect(await cliVersion("tool", host)).toBeNull();
+    expect(await cliVersion("tool", host)).toBeNull();
+    expect(runs).toBe(1);
+    const realNow = Date.now;
+    Date.now = () => realNow() + FAILED_VERSION_TTL_MS + 1;
+    try {
+      expect(await cliVersion("tool", host)).toBeNull();
+      expect(runs).toBe(2);
+    } finally {
+      Date.now = realNow;
+      clearVersionCache();
+    }
+  });
+
+  it("does not block the event loop while a command runs", async () => {
+    let ticks = 0;
+    const interval = setInterval(() => {
+      ticks += 1;
+    }, 10);
+    try {
+      const res = await defaultRunner(["sh", "-c", "sleep 0.3"], {
+        timeoutMs: 5000,
+      });
+      expect(res.exitCode).toBe(0);
+      expect(ticks).toBeGreaterThan(5);
+    } finally {
+      clearInterval(interval);
+    }
+  });
+
+  it("stops a command whose child keeps the pipe open", async () => {
+    const started = Date.now();
+    const res = await defaultRunner(["sh", "-c", "sleep 30"], {
+      timeoutMs: 100,
+    });
+    expect(res.exitCode).not.toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+});
+
+describe("prereqInstallResult", () => {
+  it("maps outcomes to the prereq protocol", () => {
+    expect(prereqInstallResult("x", { ok: true, message: "" })).toEqual({
+      ok: true,
+      installed: ["x"],
+      pendingSudo: [],
+      errors: [],
+    });
+    const bad = prereqInstallResult("x", {
+      ok: false,
+      message: "No.",
+      manual: "do it",
+    });
+    expect(bad.errors[0]?.message).toBe("No. To install it yourself: do it");
+    expect(
+      prereqInstallResult("x", { ok: false, message: "No." }).errors[0]
+        ?.message,
+    ).toBe("No.");
+  });
+});
+
+describe("host defaults", () => {
+  it("runs real commands and reports spawn failures", async () => {
+    const host = hostEnv();
+    expect(host.run).toBe(defaultRunner);
+    expect(host.readText?.("/nonexistent/definitely-not-33913")).toBeNull();
+    expect(host.readText?.(import.meta.path)).toContain("host defaults");
+    expect(host.mtimeMs?.("/nonexistent/definitely-not-33913")).toBeNull();
+    expect(host.mtimeMs?.(import.meta.path)).toBeGreaterThan(0);
+    expect((await defaultRunner(["bun", "--version"])).exitCode).toBe(0);
+    const missing = await defaultRunner(["definitely-not-a-binary-33913"]);
+    expect(missing.exitCode).toBeNull();
+    expect(missing.stderr.length).toBeGreaterThan(0);
+  });
+});
+
+describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
+  it("captures output and exit code with stdin closed", async () => {
+    const res = await runCliPrompt([
+      "bun",
+      "-e",
+      "process.stdout.write('hi'); process.stderr.write('warn'); process.exit(3)",
+    ]);
+    expect(res).toEqual({
+      exitCode: 3,
+      stdout: "hi",
+      stderr: "warn",
+      timedOut: false,
+    });
+    const eof = await runCliPrompt([
+      "bun",
+      "-e",
+      "for await (const c of process.stdin) {} console.log('eof')",
+    ]);
+    expect(eof.stdout.trim()).toBe("eof");
+  });
+
+  it("kills a CLI that ignores SIGTERM", async () => {
+    const started = Date.now();
+    const res = await runCliPrompt(
+      ["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"],
+      { timeoutMs: 200 },
+    );
+    expect(res.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 15_000);
+
+  it("reports a CLI that cannot start", async () => {
+    const res = await runCliPrompt(["/nonexistent/definitely-not-33913"]);
+    expect(res.exitCode).toBeNull();
+    expect(res.stderr).toContain("could not be started");
+    expect(cliFailureMessage("X", res)).toStartWith("X could not be run.");
+  });
+
+  it("stops a run that hangs", async () => {
+    const res = await runCliPrompt(
+      ["bun", "-e", "setTimeout(() => {}, 60000)"],
+      { timeoutMs: 200 },
+    );
+    expect(res.timedOut).toBe(true);
+    expect(cliFailureMessage("Tool", res, [], 200)).toContain(
+      "did not finish within 0 s",
+    );
+  });
+
+  it("names the cause and the next step", () => {
+    const msg = cliFailureMessage(
+      "Goose",
+      {
+        exitCode: 1,
+        stdout: "",
+        stderr:
+          "\u001b[31mError:\u001b[0m No provider configured. Run 'goose configure' first",
+        timedOut: false,
+      },
+      [
+        {
+          match: /No provider configured/i,
+          nextStep: "Run `goose configure`.",
+        },
+      ],
+    );
+    expect(msg).toContain("Goose exited with code 1.");
+    expect(msg).toContain("Error: No provider configured");
+    expect(msg).not.toContain("\u001b[");
+    expect(msg).toContain("Next step: Run `goose configure`.");
+    expect(
+      cliFailureMessage("X", {
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+      }),
+    ).toBe("X could not be run.");
+    expect(stripAnsi("\u001b[1mA\u001b[0m")).toBe("A");
+    expect(stripAnsi("\u001b7\u001b[1A\u001b[0GB\u001b8\u001b[?25h")).toBe("B");
+  });
+});
