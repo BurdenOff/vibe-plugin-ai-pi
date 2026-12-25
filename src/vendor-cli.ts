@@ -272,6 +272,9 @@ export interface CliPromptResult {
  * question (sign-in, "open the browser?") gets end-of-input instead of
  * waiting until the timeout; a run that still hangs is stopped and reported.
  */
+/** How long a timed-out CLI gets to exit after SIGTERM before SIGKILL. */
+export const KILL_GRACE_MS = 5_000;
+
 export async function runCliPrompt(
   cmd: string[],
   opts: {
@@ -299,9 +302,12 @@ export async function runCliPrompt(
       timedOut: false,
     };
   }
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
   const timer = setTimeout(() => {
     timedOut = true;
-    proc.kill();
+    proc.kill("SIGTERM");
+    // A CLI that ignores SIGTERM would otherwise keep the caller waiting.
+    killTimer = setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
   }, timeoutMs);
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
@@ -309,9 +315,11 @@ export async function runCliPrompt(
       new Response(proc.stderr as ReadableStream).text(),
       proc.exited,
     ]);
-    return { exitCode, stdout, stderr, timedOut };
+    // A run that finished cleanly as the timer fired is not a timeout.
+    return { exitCode, stdout, stderr, timedOut: timedOut && exitCode !== 0 };
   } finally {
     clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
   }
 }
 

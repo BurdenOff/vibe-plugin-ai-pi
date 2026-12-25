@@ -65,7 +65,12 @@ async function sendWithFakeCli(script: string) {
 describe("pi CLI arguments (BOFF-33913)", () => {
   it("runs one prompt without saving a pi session", () => {
     const base = { name: "t", agentType: "pi" };
-    expect(CLI_ARGS_FN(base, "hi")).toEqual(["--print", "--no-session", "hi"]);
+    expect(CLI_ARGS_FN(base, "hi")).toEqual([
+      "--print",
+      "--no-session",
+      "--",
+      "hi",
+    ]);
     expect(
       CLI_ARGS_FN({ ...base, model: "google/gemini-3-flash" }, "hi"),
     ).toEqual([
@@ -73,6 +78,7 @@ describe("pi CLI arguments (BOFF-33913)", () => {
       "--no-session",
       "--model",
       "google/gemini-3-flash",
+      "--",
       "hi",
     ]);
   });

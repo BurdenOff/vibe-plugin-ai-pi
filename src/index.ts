@@ -446,6 +446,8 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
     "--print",
     "--no-session",
     ...(config.model ? ["--model", config.model] : []),
+    // "--" ends the options, so a prompt that starts with "-" stays a prompt.
+    "--",
     prompt,
   ];
 }

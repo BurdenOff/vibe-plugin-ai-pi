@@ -255,6 +255,16 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
     expect(eof.stdout.trim()).toBe("eof");
   });
 
+  it("kills a CLI that ignores SIGTERM", async () => {
+    const started = Date.now();
+    const res = await runCliPrompt(
+      ["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"],
+      { timeoutMs: 200 },
+    );
+    expect(res.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 15_000);
+
   it("reports a CLI that cannot start", async () => {
     const res = await runCliPrompt(["/nonexistent/definitely-not-33913"]);
     expect(res.exitCode).toBeNull();
