@@ -50,6 +50,14 @@ describe("resolveCli", () => {
       "/home/u/.bun/bin/amp",
     );
     expect(resolveCli("amp", fakeHost([]))).toBeNull();
+    expect(
+      resolveCli(
+        "goose",
+        fakeHost([
+          join("/home/u", ".boff", "vibecontrols", "tools", "goose", "goose"),
+        ]),
+      ),
+    ).toBe(join("/home/u", ".boff", "vibecontrols", "tools", "goose", "goose"));
   });
 
   it("uses BUN_INSTALL and Windows extensions and folders", () => {

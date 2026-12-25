@@ -114,7 +114,10 @@ export function resolveCli(
   const pathDirs = (host.env.PATH ?? host.env.Path ?? "")
     .split(host.platform === "win32" ? ";" : delimiter)
     .filter(Boolean);
-  for (const dir of [...pathDirs, ...extraBinDirs(host)]) {
+  // Last: the per-tool cache that @vibecontrols/plugin-sdk/install
+  // downloads release binaries into.
+  const toolCache = join(host.home, ".boff", "vibecontrols", "tools", command);
+  for (const dir of [...pathDirs, ...extraBinDirs(host), toolCache]) {
     for (const name of candidateNames(command, host.platform)) {
       const full = join(dir, name);
       if (host.exists(full)) return full;
