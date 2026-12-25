@@ -317,6 +317,10 @@ export async function runCliPrompt(
     ]);
     // A run that finished cleanly as the timer fired is not a timeout.
     return { exitCode, stdout, stderr, timedOut: timedOut && exitCode !== 0 };
+  } catch (err) {
+    // Reading the output failed; do not leave the CLI running.
+    proc.kill("SIGKILL");
+    throw err;
   } finally {
     clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
