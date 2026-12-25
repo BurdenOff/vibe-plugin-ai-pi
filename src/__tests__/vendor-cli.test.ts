@@ -255,6 +255,12 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
     expect(eof.stdout.trim()).toBe("eof");
   });
 
+  it("reports a CLI that cannot start", async () => {
+    const res = await runCliPrompt(["/nonexistent/definitely-not-33913"]);
+    expect(res.exitCode).toBeNull();
+    expect(res.stderr).toContain("could not be started");
+  });
+
   it("stops a run that hangs", async () => {
     const res = await runCliPrompt(
       ["bun", "-e", "setTimeout(() => {}, 60000)"],

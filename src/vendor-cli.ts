@@ -280,21 +280,31 @@ export async function runCliPrompt(
 ): Promise<CliPromptResult> {
   const timeoutMs = opts.timeoutMs ?? 300_000;
   let timedOut = false;
-  const proc = Bun.spawn(cmd, {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    ...(opts.cwd ? { cwd: opts.cwd } : {}),
-    ...(opts.env ? { env: opts.env } : {}),
-  });
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(cmd, {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
+    });
+  } catch (err) {
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: `${cmd[0] ?? "The CLI"} could not be started (${err instanceof Error ? err.message : String(err)}); it is not installed or not on PATH.`,
+      timedOut: false,
+    };
+  }
   const timer = setTimeout(() => {
     timedOut = true;
     proc.kill();
   }, timeoutMs);
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      new Response(proc.stdout as ReadableStream).text(),
+      new Response(proc.stderr as ReadableStream).text(),
       proc.exited,
     ]);
     return { exitCode, stdout, stderr, timedOut };

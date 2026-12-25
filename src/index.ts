@@ -460,6 +460,10 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
     nextStep:
       "Run `pi` in a terminal and use /login, or give the agent the API key of the model's provider (for example GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY).",
   },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+  },
 ];
 
 /** How to install the CLI by hand. */
