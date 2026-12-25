@@ -14,12 +14,15 @@
  *   trusted, so CLIs that download their binary in `postinstall` were left
  *   without one.
  *
- * Everything here is synchronous and side-effect free apart from the install
- * itself, and takes an injectable runner so it can be tested without
+ * The plugins run inside the agent process, so nothing here may block its
+ * event loop: every command runs through an async runner, and the result of
+ * `<cli> --version` is cached per binary (keyed on the file's modification
+ * time) so the provider list does not start a process per provider on every
+ * open. Lookups take an injectable host so they can be tested without
  * touching the machine.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 
@@ -29,10 +32,14 @@ export interface RunResult {
   stderr: string;
 }
 
+/** How long a timed-out CLI gets to exit after SIGTERM before SIGKILL. */
+export const KILL_GRACE_MS = 5_000;
+
+/** Runs a command; may answer synchronously (tests) or asynchronously. */
 export type Runner = (
   cmd: string[],
   opts?: { timeoutMs?: number; env?: Record<string, string | undefined> },
-) => RunResult;
+) => RunResult | Promise<RunResult>;
 
 export interface VendorCliEnv {
   platform: NodeJS.Platform;
@@ -42,21 +49,105 @@ export interface VendorCliEnv {
   run: Runner;
   /** Path of the running executable (the agent's Bun). */
   execPath: string;
+  /**
+   * Modification time of a file, or null when it cannot be read. When set,
+   * `cliVersion` caches its answer per binary until the file changes.
+   */
+  mtimeMs?: (path: string) => number | null;
+  /** Text of a small config file, or null when it is missing or unreadable. */
+  readText?: (path: string) => string | null;
 }
 
-export const defaultRunner: Runner = (cmd, opts = {}) => {
+/** How long output may keep flowing after the process itself has exited. */
+const DRAIN_GRACE_MS = 1_000;
+
+/**
+ * Read a stream to the end, or until `stop` resolves. A child that leaves a
+ * grandchild holding the pipe (a shell wrapper, an npm shim) would otherwise
+ * keep the reader waiting after the process was stopped.
+ */
+async function collect(
+  stream: ReadableStream<Uint8Array>,
+  stop: Promise<void>,
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  void stop.then(() => reader.cancel().catch(() => undefined));
   try {
-    const proc = Bun.spawnSync(cmd, {
-      timeout: opts.timeoutMs ?? 5000,
-      stdout: "pipe",
-      stderr: "pipe",
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    // The stream was cancelled or broke: keep what was read.
+  }
+  return text + decoder.decode();
+}
+
+interface SpawnedRun extends RunResult {
+  timedOut: boolean;
+}
+
+/**
+ * Spawn a command with stdin closed and collect its output without blocking
+ * the event loop. A command that outlives `timeoutMs` gets SIGTERM, then
+ * SIGKILL after `KILL_GRACE_MS`. Throws only when it cannot be started.
+ */
+async function spawnAndCollect(
+  cmd: string[],
+  opts: {
+    cwd?: string;
+    timeoutMs: number;
+    env?: Record<string, string | undefined>;
+  },
+): Promise<SpawnedRun> {
+  const proc = Bun.spawn(cmd, {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+  });
+  let timedOut = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGTERM");
+    // A CLI that ignores SIGTERM would otherwise keep the caller waiting.
+    killTimer = setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+  }, opts.timeoutMs);
+  const drained = proc.exited.then(
+    () =>
+      new Promise<void>((resolve) => {
+        drainTimer = setTimeout(resolve, DRAIN_GRACE_MS);
+      }),
+  );
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      collect(proc.stdout as ReadableStream<Uint8Array>, drained),
+      collect(proc.stderr as ReadableStream<Uint8Array>, drained),
+      proc.exited,
+    ]);
+    // A run that finished cleanly as the timer fired is not a timeout.
+    return { exitCode, stdout, stderr, timedOut: timedOut && exitCode !== 0 };
+  } finally {
+    clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+    if (drainTimer) clearTimeout(drainTimer);
+  }
+}
+
+/** Run a command without blocking the event loop (5 s unless told). */
+export const defaultRunner: Runner = async (cmd, opts = {}) => {
+  try {
+    const { exitCode, stdout, stderr } = await spawnAndCollect(cmd, {
+      timeoutMs: opts.timeoutMs ?? 5000,
       ...(opts.env ? { env: opts.env } : {}),
     });
-    return {
-      exitCode: proc.exitCode,
-      stdout: proc.stdout.toString(),
-      stderr: proc.stderr.toString(),
-    };
+    return { exitCode, stdout, stderr };
   } catch (err) {
     return {
       exitCode: null,
@@ -65,6 +156,22 @@ export const defaultRunner: Runner = (cmd, opts = {}) => {
     };
   }
 };
+
+function fileMtimeMs(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function readTextFile(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
 
 export function hostEnv(): VendorCliEnv {
   return {
@@ -76,6 +183,8 @@ export function hostEnv(): VendorCliEnv {
     exists: existsSync,
     run: defaultRunner,
     execPath: process.execPath,
+    mtimeMs: fileMtimeMs,
+    readText: readTextFile,
   };
 }
 
@@ -128,27 +237,71 @@ export function resolveCli(
   return null;
 }
 
-/** First line of `<cli> --version`, or null when it cannot run. */
-export function cliVersion(
-  command: string,
-  host: VendorCliEnv = hostEnv(),
-  args: string[] = ["--version"],
-  timeoutMs = 8000,
-): string | null {
-  const bin = resolveCli(command, host);
-  if (!bin) return null;
-  const res = host.run([bin, ...args], { timeoutMs });
+/** How long a failed version check is remembered before it is retried. */
+export const FAILED_VERSION_TTL_MS = 15_000;
+
+interface VersionCacheEntry {
+  mtimeMs: number;
+  at: number;
+  value: Promise<string | null>;
+}
+
+const versionCache = new Map<string, VersionCacheEntry>();
+
+/** Forget cached version checks (after an install, and in tests). */
+export function clearVersionCache(): void {
+  versionCache.clear();
+}
+
+async function runVersion(
+  bin: string,
+  args: string[],
+  host: VendorCliEnv,
+  timeoutMs: number,
+): Promise<string | null> {
+  const res = await host.run([bin, ...args], { timeoutMs });
   if (res.exitCode !== 0) return null;
   const line = (res.stdout.trim() || res.stderr.trim()).split("\n")[0] ?? "";
   return line.trim() || "installed";
 }
 
-/** Major version of the Node.js on PATH, or null when there is none. */
-export function nodeMajor(host: VendorCliEnv = hostEnv()): number | null {
-  const bin = resolveCli("node", host);
+/**
+ * First line of `<cli> --version`, or null when it cannot run. A working
+ * answer is cached until the binary changes; a failure for
+ * `FAILED_VERSION_TTL_MS`. Concurrent callers share one run.
+ */
+export async function cliVersion(
+  command: string,
+  host: VendorCliEnv = hostEnv(),
+  args: string[] = ["--version"],
+  timeoutMs = 8000,
+): Promise<string | null> {
+  const bin = resolveCli(command, host);
   if (!bin) return null;
-  const res = host.run([bin, "--version"]);
-  const m = /v?(\d+)\./.exec(res.stdout.trim());
+  const mtimeMs = host.mtimeMs?.(bin) ?? null;
+  if (mtimeMs === null) return runVersion(bin, args, host, timeoutMs);
+  const key = `${bin}\u0000${args.join("\u0000")}`;
+  const cached = versionCache.get(key);
+  if (cached && cached.mtimeMs === mtimeMs) {
+    const value = await cached.value;
+    if (value !== null || Date.now() - cached.at < FAILED_VERSION_TTL_MS)
+      return value;
+  }
+  const entry: VersionCacheEntry = {
+    mtimeMs,
+    at: Date.now(),
+    value: runVersion(bin, args, host, timeoutMs),
+  };
+  versionCache.set(key, entry);
+  return entry.value;
+}
+
+/** Major version of the Node.js on PATH, or null when there is none. */
+export async function nodeMajor(
+  host: VendorCliEnv = hostEnv(),
+): Promise<number | null> {
+  const version = await cliVersion("node", host);
+  const m = /v?(\d+)\./.exec(version ?? "");
   return m ? Number(m[1]) : null;
 }
 
@@ -178,10 +331,10 @@ function lastLines(text: string, count = 4): string {
  * `~/.bun/bin` without sudo; npm is the fallback. Packages that fetch their
  * binary in an install script are trusted explicitly (`trust`).
  */
-export function installNpmCli(
+export async function installNpmCli(
   pkg: string,
   options: { trust?: string[]; host?: VendorCliEnv; timeoutMs?: number } = {},
-): InstallOutcome {
+): Promise<InstallOutcome> {
   const host = options.host ?? hostEnv();
   const trust = options.trust ?? [];
   const timeoutMs = options.timeoutMs ?? 240_000;
@@ -194,8 +347,11 @@ export function installNpmCli(
     (/^bun(\.exe)?$/i.test(basename(host.execPath)) ? host.execPath : null);
   if (bun) {
     const cmd = [bun, "add", "-g", ...(trust.length ? ["--trust"] : []), pkg];
-    const res = host.run(cmd, { timeoutMs });
-    if (res.exitCode === 0) return { ok: true, message: cmd.join(" "), manual };
+    const res = await host.run(cmd, { timeoutMs });
+    if (res.exitCode === 0) {
+      clearVersionCache();
+      return { ok: true, message: cmd.join(" "), manual };
+    }
     failures.push(
       `bun: ${lastLines(res.stderr || res.stdout) || `exit ${res.exitCode}`}`,
     );
@@ -205,16 +361,21 @@ export function installNpmCli(
   if (npm) {
     const allow = trust.length ? [`--allow-scripts=${trust.join(",")}`] : [];
     const cmd = [npm, "install", "-g", ...allow, pkg];
-    const res = host.run(cmd, { timeoutMs });
-    if (res.exitCode === 0) return { ok: true, message: cmd.join(" "), manual };
+    const res = await host.run(cmd, { timeoutMs });
+    if (res.exitCode === 0) {
+      clearVersionCache();
+      return { ok: true, message: cmd.join(" "), manual };
+    }
     const out = res.stderr || res.stdout;
     if (/EACCES|permission denied/i.test(out) && host.platform !== "win32") {
       // The global prefix is root-owned: install into the user's prefix.
       const prefix = join(host.home, ".npm-global");
       const userCmd = [npm, "install", "-g", "--prefix", prefix, ...allow, pkg];
-      const retry = host.run(userCmd, { timeoutMs });
-      if (retry.exitCode === 0)
+      const retry = await host.run(userCmd, { timeoutMs });
+      if (retry.exitCode === 0) {
+        clearVersionCache();
         return { ok: true, message: userCmd.join(" "), manual };
+      }
       failures.push(
         `npm: ${lastLines(retry.stderr || retry.stdout) || `exit ${retry.exitCode}`}`,
       );
@@ -267,9 +428,6 @@ export interface CliPromptResult {
   timedOut: boolean;
 }
 
-/** How long a timed-out CLI gets to exit after SIGTERM before SIGKILL. */
-export const KILL_GRACE_MS = 5_000;
-
 /**
  * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
  * question (sign-in, "open the browser?") gets end-of-input instead of
@@ -283,14 +441,9 @@ export async function runCliPrompt(
     env?: Record<string, string | undefined>;
   } = {},
 ): Promise<CliPromptResult> {
-  const timeoutMs = opts.timeoutMs ?? 300_000;
-  let timedOut = false;
-  let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(cmd, {
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
+    return await spawnAndCollect(cmd, {
+      timeoutMs: opts.timeoutMs ?? 300_000,
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
     });
@@ -301,29 +454,6 @@ export async function runCliPrompt(
       stderr: `${cmd[0] ?? "The CLI"} could not be started (${err instanceof Error ? err.message : String(err)}); it is not installed or not on PATH.`,
       timedOut: false,
     };
-  }
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    proc.kill("SIGTERM");
-    // A CLI that ignores SIGTERM would otherwise keep the caller waiting.
-    killTimer = setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
-  }, timeoutMs);
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout as ReadableStream).text(),
-      new Response(proc.stderr as ReadableStream).text(),
-      proc.exited,
-    ]);
-    // A run that finished cleanly as the timer fired is not a timeout.
-    return { exitCode, stdout, stderr, timedOut: timedOut && exitCode !== 0 };
-  } catch (err) {
-    // Reading the output failed; do not leave the CLI running.
-    proc.kill("SIGKILL");
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    if (killTimer) clearTimeout(killTimer);
   }
 }
 

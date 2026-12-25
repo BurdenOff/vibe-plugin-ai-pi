@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { join } from "node:path";
 import {
+  clearVersionCache,
   cliFailureMessage,
   cliVersion,
   defaultRunner,
   extraBinDirs,
+  FAILED_VERSION_TTL_MS,
   hostEnv,
   installNpmCli,
   nodeMajor,
@@ -86,36 +88,36 @@ describe("resolveCli", () => {
 });
 
 describe("cliVersion / nodeMajor / parseVersion", () => {
-  it("returns the first output line, or null when missing or failing", () => {
+  it("returns the first output line, or null when missing or failing", async () => {
     const host = fakeHost(["/usr/bin/tool"], () => ({
       exitCode: 0,
       stdout: "tool 1.2.3\nextra",
       stderr: "",
     }));
-    expect(cliVersion("tool", host)).toBe("tool 1.2.3");
-    expect(cliVersion("missing", host)).toBeNull();
+    expect(await cliVersion("tool", host)).toBe("tool 1.2.3");
+    expect(await cliVersion("missing", host)).toBeNull();
     const failing = fakeHost(["/usr/bin/tool"], () => ({
       exitCode: 1,
       stdout: "",
       stderr: "x",
     }));
-    expect(cliVersion("tool", failing)).toBeNull();
+    expect(await cliVersion("tool", failing)).toBeNull();
     const silent = fakeHost(["/usr/bin/tool"], () => ({
       exitCode: 0,
       stdout: "",
       stderr: "",
     }));
-    expect(cliVersion("tool", silent)).toBe("installed");
+    expect(await cliVersion("tool", silent)).toBe("installed");
   });
 
-  it("reads the Node major version", () => {
+  it("reads the Node major version", async () => {
     const host = fakeHost(["/usr/bin/node"], () => ({
       exitCode: 0,
       stdout: "v18.19.1\n",
       stderr: "",
     }));
-    expect(nodeMajor(host)).toBe(18);
-    expect(nodeMajor(fakeHost([]))).toBeNull();
+    expect(await nodeMajor(host)).toBe(18);
+    expect(await nodeMajor(fakeHost([]))).toBeNull();
   });
 
   it("parses versions", () => {
@@ -126,9 +128,9 @@ describe("cliVersion / nodeMajor / parseVersion", () => {
 });
 
 describe("installNpmCli", () => {
-  it("installs with bun first and trusts install scripts when asked", () => {
+  it("installs with bun first and trusts install scripts when asked", async () => {
     const host = fakeHost(["/usr/bin/bun", "/usr/bin/npm"]);
-    const out = installNpmCli("@ampcode/cli", {
+    const out = await installNpmCli("@ampcode/cli", {
       trust: ["@ampcode/cli"],
       host,
     });
@@ -142,13 +144,13 @@ describe("installNpmCli", () => {
     ]);
   });
 
-  it("uses the agent's own Bun when bun is not on PATH", () => {
+  it("uses the agent's own Bun when bun is not on PATH", async () => {
     const host = fakeHost([], undefined, { execPath: "/opt/bun/bun" });
-    expect(installNpmCli("x", { host }).ok).toBe(true);
+    expect((await installNpmCli("x", { host })).ok).toBe(true);
     expect(host.calls[0]?.[0]).toBe("/opt/bun/bun");
   });
 
-  it("falls back to npm with allowed scripts, then to a user prefix on EACCES", () => {
+  it("falls back to npm with allowed scripts, then to a user prefix on EACCES", async () => {
     const host = fakeHost(["/usr/bin/bun", "/usr/bin/npm"], (cmd) => {
       if (cmd[0] === "/usr/bin/bun")
         return { exitCode: 1, stdout: "", stderr: "bun broke" };
@@ -156,7 +158,7 @@ describe("installNpmCli", () => {
         return { exitCode: 0, stdout: "", stderr: "" };
       return { exitCode: 243, stdout: "", stderr: "npm error code EACCES" };
     });
-    const out = installNpmCli("opencode-ai", {
+    const out = await installNpmCli("opencode-ai", {
       trust: ["opencode-ai"],
       host,
     });
@@ -172,7 +174,7 @@ describe("installNpmCli", () => {
     expect(out.message).toContain("/home/u/.npm-global");
   });
 
-  it("reports every failure and the manual command", () => {
+  it("reports every failure and the manual command", async () => {
     const host = fakeHost(["/usr/bin/bun", "/usr/bin/npm"], (cmd) =>
       cmd.includes("--prefix")
         ? { exitCode: 1, stdout: "", stderr: "still no" }
@@ -180,7 +182,7 @@ describe("installNpmCli", () => {
           ? { exitCode: 1, stdout: "E404 not found", stderr: "" }
           : { exitCode: 1, stdout: "", stderr: "" },
     );
-    const out = installNpmCli("pkg", { host });
+    const out = await installNpmCli("pkg", { host });
     expect(out.ok).toBe(false);
     expect(out.message).toContain("bun: exit 1");
     expect(out.message).toContain("npm: E404 not found");
@@ -191,15 +193,93 @@ describe("installNpmCli", () => {
         ? { exitCode: 1, stdout: "", stderr: "" }
         : { exitCode: 1, stdout: "", stderr: "EACCES" },
     );
-    expect(installNpmCli("pkg", { host: eacces }).message).toContain(
+    expect((await installNpmCli("pkg", { host: eacces })).message).toContain(
       "npm: exit 1",
     );
   });
 
-  it("says what to install when neither bun nor npm exists", () => {
-    const out = installNpmCli("pkg", { host: fakeHost([]) });
+  it("says what to install when neither bun nor npm exists", async () => {
+    const out = await installNpmCli("pkg", { host: fakeHost([]) });
     expect(out.ok).toBe(false);
     expect(out.message).toContain("Neither bun nor npm");
+  });
+});
+
+describe("cliVersion cache", () => {
+  it("caches a working answer per binary until the file changes", async () => {
+    clearVersionCache();
+    let mtime = 1;
+    let runs = 0;
+    const host = fakeHost(
+      ["/usr/bin/tool"],
+      () => {
+        runs += 1;
+        return { exitCode: 0, stdout: `tool ${runs}.0.0`, stderr: "" };
+      },
+      { mtimeMs: () => mtime },
+    );
+    const [a, b] = await Promise.all([
+      cliVersion("tool", host),
+      cliVersion("tool", host),
+    ]);
+    expect(a).toBe("tool 1.0.0");
+    expect(b).toBe("tool 1.0.0");
+    expect(await cliVersion("tool", host)).toBe("tool 1.0.0");
+    expect(runs).toBe(1);
+    mtime = 2;
+    expect(await cliVersion("tool", host)).toBe("tool 2.0.0");
+    expect(runs).toBe(2);
+    clearVersionCache();
+  });
+
+  it("retries a failed check only after the failure TTL", async () => {
+    clearVersionCache();
+    let runs = 0;
+    const host = fakeHost(
+      ["/usr/bin/tool"],
+      () => {
+        runs += 1;
+        return { exitCode: 1, stdout: "", stderr: "broken" };
+      },
+      { mtimeMs: () => 5 },
+    );
+    expect(await cliVersion("tool", host)).toBeNull();
+    expect(await cliVersion("tool", host)).toBeNull();
+    expect(runs).toBe(1);
+    const realNow = Date.now;
+    Date.now = () => realNow() + FAILED_VERSION_TTL_MS + 1;
+    try {
+      expect(await cliVersion("tool", host)).toBeNull();
+      expect(runs).toBe(2);
+    } finally {
+      Date.now = realNow;
+      clearVersionCache();
+    }
+  });
+
+  it("does not block the event loop while a command runs", async () => {
+    let ticks = 0;
+    const interval = setInterval(() => {
+      ticks += 1;
+    }, 10);
+    try {
+      const res = await defaultRunner(["sh", "-c", "sleep 0.3"], {
+        timeoutMs: 5000,
+      });
+      expect(res.exitCode).toBe(0);
+      expect(ticks).toBeGreaterThan(5);
+    } finally {
+      clearInterval(interval);
+    }
+  });
+
+  it("stops a command whose child keeps the pipe open", async () => {
+    const started = Date.now();
+    const res = await defaultRunner(["sh", "-c", "sleep 30"], {
+      timeoutMs: 100,
+    });
+    expect(res.exitCode).not.toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
   });
 });
 
@@ -225,10 +305,15 @@ describe("prereqInstallResult", () => {
 });
 
 describe("host defaults", () => {
-  it("runs real commands and reports spawn failures", () => {
-    expect(hostEnv().run).toBe(defaultRunner);
-    expect(defaultRunner(["bun", "--version"]).exitCode).toBe(0);
-    const missing = defaultRunner(["definitely-not-a-binary-33913"]);
+  it("runs real commands and reports spawn failures", async () => {
+    const host = hostEnv();
+    expect(host.run).toBe(defaultRunner);
+    expect(host.readText?.("/nonexistent/definitely-not-33913")).toBeNull();
+    expect(host.readText?.(import.meta.path)).toContain("host defaults");
+    expect(host.mtimeMs?.("/nonexistent/definitely-not-33913")).toBeNull();
+    expect(host.mtimeMs?.(import.meta.path)).toBeGreaterThan(0);
+    expect((await defaultRunner(["bun", "--version"])).exitCode).toBe(0);
+    const missing = await defaultRunner(["definitely-not-a-binary-33913"]);
     expect(missing.exitCode).toBeNull();
     expect(missing.stderr.length).toBeGreaterThan(0);
   });

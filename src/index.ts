@@ -382,21 +382,12 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([cliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          message: `${DISPLAY} ${proc.stdout.toString().trim()}`,
-        };
-      return { ok: false, message: `${DISPLAY} not available` };
-    } catch {
+    if (!resolveCli(CLI_COMMAND))
       return { ok: false, message: `${DISPLAY} not installed` };
-    }
+    const version = await getCliVersion();
+    return version
+      ? { ok: true, message: `${DISPLAY} ${version}` }
+      : { ok: false, message: `${DISPLAY} not available` };
   }
 
   getCapabilities() {
@@ -474,7 +465,7 @@ const INSTALL_HINT =
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
+function getCliVersion(): Promise<string | null> {
   return cliVersion(CLI_COMMAND);
 }
 
@@ -483,13 +474,15 @@ function getCliVersion(): string | null {
  * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
  * the next step when a prompt is sent.
  */
-export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+export async function providerReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
+}> {
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) {
     return {
@@ -499,7 +492,7 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = cliVersion(CLI_COMMAND, host);
+  const version = await cliVersion(CLI_COMMAND, host);
   if (!version) {
     return {
       installed: true,
@@ -517,17 +510,17 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
   };
 }
 
-function installCli(): InstallOutcome {
+function installCli(): Promise<InstallOutcome> {
   return installNpmCli(CLI_NPM_PACKAGE);
 }
 
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
-  version: () => string | null = getCliVersion,
+  version: () => string | null | Promise<string | null> = getCliVersion,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const found = version();
+    .get("/status", async () => {
+      const found = await version();
       return {
         satisfied: Boolean(found),
         missing: found
@@ -543,10 +536,10 @@ export function createPrereqsRoutes(
       };
     })
     .post("/install", async () => {
-      if (version())
+      if (await version())
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
       const outcome = await install();
-      if (outcome.ok && !version()) {
+      if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
           message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,

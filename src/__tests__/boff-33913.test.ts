@@ -85,18 +85,18 @@ describe("pi CLI arguments (BOFF-33913)", () => {
 });
 
 describe("pi readiness", () => {
-  it("is ready when the CLI runs", () => {
-    expect(providerReadiness(host("1.11.0"))).toMatchObject({
+  it("is ready when the CLI runs", async () => {
+    expect(await providerReadiness(host("1.11.0"))).toMatchObject({
       installed: true,
       ready: true,
     });
   });
 
-  it("names the install step when the CLI is missing or broken", () => {
-    const missing = providerReadiness(host(null, false));
+  it("names the install step when the CLI is missing or broken", async () => {
+    const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install pi");
-    const broken = providerReadiness(host(null));
+    const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
   });
