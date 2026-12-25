@@ -348,7 +348,9 @@ export function cliFailureMessage(
   const hint = hints.find((h) => h.match.test(output));
   const head = result.timedOut
     ? `${display} did not finish within ${Math.round(timeoutMs / 1000)} s and was stopped.`
-    : `${display} exited with code ${result.exitCode ?? "unknown"}.`;
+    : result.exitCode === null
+      ? `${display} could not be run.`
+      : `${display} exited with code ${result.exitCode}.`;
   return [head, tail, hint ? `Next step: ${hint.nextStep}` : ""]
     .filter(Boolean)
     .join("\n");

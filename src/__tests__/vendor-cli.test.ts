@@ -259,6 +259,7 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
     const res = await runCliPrompt(["/nonexistent/definitely-not-33913"]);
     expect(res.exitCode).toBeNull();
     expect(res.stderr).toContain("could not be started");
+    expect(cliFailureMessage("X", res)).toStartWith("X could not be run.");
   });
 
   it("stops a run that hangs", async () => {
@@ -300,7 +301,7 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
         stderr: "",
         timedOut: false,
       }),
-    ).toBe("X exited with code unknown.");
+    ).toBe("X could not be run.");
     expect(stripAnsi("\u001b[1mA\u001b[0m")).toBe("A");
     expect(stripAnsi("\u001b7\u001b[1A\u001b[0GB\u001b8\u001b[?25h")).toBe("B");
   });
