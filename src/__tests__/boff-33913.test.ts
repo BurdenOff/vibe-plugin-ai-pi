@@ -6,6 +6,7 @@ import {
   CLI_ARGS_FN,
   createPlugin,
   createPrereqsRoutes,
+  piSignInSource,
   providerReadiness,
 } from "../index.js";
 import type { VendorCliEnv } from "../vendor-cli.js";
@@ -15,7 +16,7 @@ const BIN = "/usr/bin/pi";
 function host(version: string | null, present = true): VendorCliEnv {
   return {
     platform: "linux",
-    env: { PATH: "/usr/bin" },
+    env: { PATH: "/usr/bin", ANTHROPIC_API_KEY: "test-key" },
     home: "/home/u",
     execPath: "/usr/bin/bun",
     exists: (p) => present && p === BIN,
@@ -120,6 +121,57 @@ describe("pi readiness", () => {
     const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
+  });
+});
+
+describe("pi sign-in readiness", () => {
+  const signedOut = (
+    env: Record<string, string> = {},
+    files: Record<string, string> = {},
+  ): VendorCliEnv => ({
+    ...host("1.11.0"),
+    env: { PATH: "/usr/bin", ...env },
+    readText: (p) => files[p] ?? null,
+  });
+
+  it("is not ready without a model credential, and says how to add one", async () => {
+    const r = await providerReadiness(signedOut());
+    expect(r).toMatchObject({
+      installed: true,
+      ready: false,
+      version: "1.11.0",
+    });
+    expect(r.message).toBe(
+      "Pi 1.11.0 is installed but has no model sign-in or API key.",
+    );
+    expect(r.nextStep).toContain("/login");
+  });
+
+  it("finds keys in the environment, auth.json and models.json", () => {
+    expect(piSignInSource(signedOut())).toBeNull();
+    expect(piSignInSource(signedOut({ OPENROUTER_API_KEY: "k" }))).toBe(
+      "OPENROUTER_API_KEY",
+    );
+    expect(piSignInSource(signedOut({ GROQ_API_KEY: "  " }))).toBeNull();
+    expect(
+      piSignInSource(
+        signedOut({}, { "/home/u/.pi/agent/auth.json": '{"anthropic":{}}' }),
+      ),
+    ).toBe("/home/u/.pi/agent/auth.json");
+    expect(
+      piSignInSource(signedOut({}, { "/home/u/.pi/agent/auth.json": "{}" })),
+    ).toBeNull();
+    expect(
+      piSignInSource(signedOut({}, { "/home/u/.pi/agent/auth.json": "{bad" })),
+    ).toBeNull();
+    expect(
+      piSignInSource(
+        signedOut(
+          { PI_CODING_AGENT_DIR: "/data/pi" },
+          { "/data/pi/models.json": '{"providers":{"local":{}}}' },
+        ),
+      ),
+    ).toBe("/data/pi/models.json");
   });
 });
 

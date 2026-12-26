@@ -24,6 +24,7 @@ import {
   shortVersion,
   stripAnsi,
   type RunResult,
+  VERSION_RETRY_TIMEOUT_MS,
   type VendorCliEnv,
 } from "../vendor-cli.js";
 
@@ -522,5 +523,56 @@ describe("hostEnv file helpers", () => {
     expect((host.readHead?.(script) ?? "").length).toBeLessThanOrEqual(256);
     expect(host.readHead?.(join(dir, "missing"))).toBeNull();
     expect(host.realPath?.(join(dir, "missing"))).toBe(join(dir, "missing"));
+  });
+});
+
+describe("version check retry after a timeout (BOFF-33913)", () => {
+  function slowHost(results: RunResult[]) {
+    const timeouts: (number | undefined)[] = [];
+    const host: VendorCliEnv = {
+      platform: "win32",
+      env: { PATH: "C:\\bin" },
+      home: "C:\\Users\\u",
+      exists: (p) => p === join("C:\\bin", "slowtool.exe"),
+      execPath: "C:\\agent\\bun.exe",
+      run: (_cmd, opts) => {
+        timeouts.push(opts?.timeoutMs);
+        return (
+          results.shift() ?? { exitCode: 1, stdout: "", stderr: "no more" }
+        );
+      },
+    };
+    return { host, timeouts };
+  }
+
+  it("tries once more with a longer limit when the first start timed out", async () => {
+    clearVersionCache();
+    const { host, timeouts } = slowHost([
+      { exitCode: null, stdout: "", stderr: "", timedOut: true },
+      { exitCode: 0, stdout: "slowtool 2.0.0\n", stderr: "" },
+    ]);
+    expect(await cliVersion("slowtool", host)).toBe("slowtool 2.0.0");
+    expect(timeouts).toEqual([8000, VERSION_RETRY_TIMEOUT_MS]);
+  });
+
+  it("does not retry a CLI that answered with an error", async () => {
+    clearVersionCache();
+    const { host, timeouts } = slowHost([
+      { exitCode: 1, stdout: "", stderr: "broken" },
+    ]);
+    expect(await cliVersion("slowtool", host)).toBeNull();
+    expect(timeouts).toEqual([8000]);
+  });
+
+  it("reports a timeout from the default runner", async () => {
+    const res = await defaultRunner(
+      [process.execPath, "-e", "setTimeout(() => {}, 30000)"],
+      { timeoutMs: 100 },
+    );
+    expect(res.timedOut).toBe(true);
+    const quick = await defaultRunner([process.execPath, "-e", "0"], {
+      timeoutMs: 10_000,
+    });
+    expect(quick.timedOut).toBeUndefined();
   });
 });
