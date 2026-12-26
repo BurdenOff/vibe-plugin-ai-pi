@@ -6,6 +6,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
@@ -456,12 +457,14 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
 /** Longest a one-shot prompt may run before it is stopped. */
 const PROMPT_TIMEOUT_MS = 300_000;
 
+const SIGN_IN_STEP =
+  "Run `pi` in a terminal and use /login, or give the agent the API key of the model's provider (for example GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY).";
+
 /** Known failure causes and what the user should do (BOFF-33913). */
 const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match: /no api key|\/login|not logged in|unauthori[sz]ed|\b401\b/i,
-    nextStep:
-      "Run `pi` in a terminal and use /login, or give the agent the API key of the model's provider (for example GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY).",
+    nextStep: SIGN_IN_STEP,
   },
   {
     match: /could not be started|not found in \$PATH|ENOENT/i,
@@ -481,9 +484,96 @@ async function getCliVersion(): Promise<string | null> {
 }
 
 /**
+ * Provider credentials Pi reads from the environment (from
+ * @earendil-works/pi-ai's provider table), plus the AWS credentials of its
+ * Amazon Bedrock provider.
+ */
+const PI_CREDENTIAL_ENV = [
+  "AI_GATEWAY_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
+  "ANT_LING_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE",
+  "AZURE_OPENAI_API_KEY",
+  "BASETEN_API_KEY",
+  "CEREBRAS_API_KEY",
+  "CLOUDFLARE_API_KEY",
+  "COPILOT_GITHUB_TOKEN",
+  "DEEPSEEK_API_KEY",
+  "FIREWORKS_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_CLOUD_API_KEY",
+  "GROQ_API_KEY",
+  "HF_TOKEN",
+  "KIMI_API_KEY",
+  "META_API_KEY",
+  "MINIMAX_API_KEY",
+  "MINIMAX_CN_API_KEY",
+  "MISTRAL_API_KEY",
+  "MOONSHOT_API_KEY",
+  "NVIDIA_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENCODE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "QWEN_TOKEN_PLAN_API_KEY",
+  "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+  "RADIUS_API_KEY",
+  "TOGETHER_API_KEY",
+  "TYPESAFE_API_KEY",
+  "XAI_API_KEY",
+  "XIAOMI_API_KEY",
+  "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+  "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+  "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+  "ZAI_API_KEY",
+  "ZAI_CODING_CN_API_KEY",
+];
+
+function hasEntries(text: string | null): boolean {
+  if (!text) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return (
+      Boolean(parsed) &&
+      typeof parsed === "object" &&
+      Object.keys(parsed as object).length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where Pi would find a model credential, or null when it has none and every
+ * prompt would stop with "No API key found for the selected model". Pi reads
+ * provider keys from the environment, sign-ins made with /login from
+ * `auth.json`, and custom providers from `models.json`, both in its agent
+ * folder (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`).
+ */
+export function piSignInSource(host: VendorCliEnv): string | null {
+  for (const key of PI_CREDENTIAL_ENV) {
+    if (host.env[key]?.trim()) return key;
+  }
+  const agentDir =
+    host.env.PI_CODING_AGENT_DIR?.trim() || join(host.home, ".pi", "agent");
+  const read = host.readText ?? (() => null);
+  for (const file of ["auth.json", "models.json"]) {
+    const path = join(agentDir, file);
+    if (hasEntries(read(path))) return path;
+  }
+  return null;
+}
+
+/**
  * Install/readiness state for the provider picker and `vibe ai list`
- * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
- * the next step when a prompt is sent.
+ * (BOFF-33913): installed, runnable, and signed in to a model provider.
  */
 export async function providerReadiness(
   host: VendorCliEnv = hostEnv(),
@@ -517,6 +607,15 @@ export async function providerReadiness(
       message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed${launch.viaBun ? " (also on the agent's Bun)" : ""}.`,
       nextStep:
         "Reinstall it with `vibe ai install pi`. If it still fails, install Node.js 22.19 or newer (Pi is a Node.js program) and press Check again.",
+    };
+  }
+  if (!piSignInSource(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${shortVersion(version)} is installed but has no model sign-in or API key.`,
+      nextStep: SIGN_IN_STEP,
     };
   }
   return {
