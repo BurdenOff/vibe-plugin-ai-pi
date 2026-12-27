@@ -7,3 +7,4 @@ bun.lock
 # AI review standard (apply-ai-review.ts). Reformatting them here would make
 # them drift from their sources.
 .github/
+bunfig.toml
