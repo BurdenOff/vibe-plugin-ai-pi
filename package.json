@@ -26,7 +26,7 @@
     "elysia": "^1.4.29"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1226.2",
+    "@burdenoff/toolchain": "2026.1230.1",
     "@types/bun": "^1.5.0",
     "knip": "^6.49.0",
     "rimraf": "^6.1.4",
