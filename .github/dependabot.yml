@@ -1,19 +1,45 @@
-# Version updates run monthly, grouped, without automatic rebases (BOFF-10423).
-# Rebasing every open PR whenever main moved re-ran its PR checks many times and
-# was about a quarter of the org's Actions minutes. Security updates are not
-# affected by this schedule. Comment "@dependabot rebase" on a PR to refresh it.
+# Dependabot version updates for a Burdenoff repository (BOFF-33192).
+# Rendered into each repository by `bun scripts/dependabot-rollout.ts` in
+# BurdenOff/ci-workflows (BOFF-36790), which keeps only the ecosystems the
+# repository has. Change the template there and re-render; repository-specific
+# holds go at the end of an ecosystem's ignore list.
+#
+# Fleet rules this file encodes:
+# - Version updates run monthly, grouped, without automatic rebases
+#   (BOFF-10423: rebasing every open pull request when main moved was about a
+#   quarter of the org's Actions minutes). Security updates are off org-wide
+#   on purpose (BOFF-10449).
+# - A new release waits 3 days before Dependabot proposes it (cooldown), the
+#   same age as the toolchain's bunfig minimumReleaseAge.
+# - @burdenoff/* packages are exact CalVer pins moved by the fleet bump tool,
+#   never by Dependabot.
+# - Every documented version pin has an ignore entry, so Dependabot never opens
+#   the bumps that the 2026-11-13 sweep merged and that had to be reverted
+#   (toolchain plan section 13, infra-specs engineering/toolchain/
+#   00-bun-native-toolchain-migration-plan.md, and the exceptions in
+#   01-migration-blockers-and-exceptions.md). Each line moves in its own ticket:
+#   remove the ignore entry in that ticket, not here.
+#
+# The NPM_READ_TOKEN organisation secret lets Dependabot read the private
+# @burdenoff packages; replaces-base makes it the only npm registry.
 version: 2
-# No private registry: this repository is public and every package it depends on
-# is public on npmjs.org. The organisation's Dependabot NPM_READ_TOKEN is only
-# visible to private repositories, so referencing it here failed every bun
-# update run with "Secret Not Found" (BOFF-32810).
+registries:
+  burdenoff-npmjs:
+    type: "npm-registry"
+    url: "https://registry.npmjs.org"
+    token: "${{secrets.NPM_READ_TOKEN}}"
+    replaces-base: true
 updates:
   - package-ecosystem: "bun"
     directory: "/"
+    registries:
+      - burdenoff-npmjs
     schedule:
       interval: "monthly"
       time: "04:00"
       timezone: "Asia/Kolkata"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     rebase-strategy: "disabled"
     commit-message:
@@ -26,12 +52,64 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # Fleet-owned exact CalVer pins (fleet bump tool).
+      - dependency-name: "@burdenoff/*"
+      # Managed by `boff sync --dev-tools`; `boff doctor` fails when the
+      # declared ranges differ from the toolchain's.
+      - dependency-name: "@types/bun"
+      - dependency-name: "@types/node"
+      - dependency-name: "knip"
+      - dependency-name: "lefthook"
+      # Prisma majors move with the Prisma programme (BOFF-33201), never alone.
+      - dependency-name: "prisma"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/*"
+        update-types: ["version-update:semver-major"]
+      # TypeScript 7 has no JS API; the fleet stays on 6.0.3 for .d.ts emit.
+      - dependency-name: "typescript"
+        versions: [">=7.0.0"]
+      # GraphQL Yoga 6 and its plugin wave move together with the Hive gateway
+      # runtime; the yoga 6 plugins peer on @envelop/core 6.
+      - dependency-name: "graphql-yoga"
+        versions: [">=6.0.0"]
+      - dependency-name: "@graphql-yoga/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@envelop/*"
+        update-types: ["version-update:semver-major"]
+      # One version across all four gateways, bumped together.
+      - dependency-name: "@graphql-hive/gateway-runtime"
+      # Elysia 2 is a release candidate.
+      - dependency-name: "elysia"
+        versions: [">=2.0.0"]
+      # Vitest 5 clears mocks by default; Vitest is being removed for bun test.
+      - dependency-name: "vitest"
+        versions: [">=5.0.0"]
+      # ESLint stays on 9 where it remains (it is being replaced by bun lint).
+      - dependency-name: "eslint"
+        versions: [">=10.0.0"]
+      # OpenTelemetry core 3 and the 0.300 SDK line move fleet-wide in one
+      # change; the SDK fails to load where core 2 is pinned.
+      - dependency-name: "@opentelemetry/*"
+        versions: [">=3.0.0", ">=0.300.0 <1.0.0"]
+      # @types/vscode must equal the engines.vscode floor, or vsce refuses
+      # to package the extension.
+      - dependency-name: "@types/vscode"
+      # Capacitor needs a native `cap sync` in the same change.
+      - dependency-name: "@capacitor/*"
+      # axe-core 4.14 is a documented hold (WCAG gate).
+      - dependency-name: "axe-core"
+        versions: [">=4.14.0"]
+      # Exact pin: the lint plugin bundles a newer compiler.
+      - dependency-name: "babel-plugin-react-compiler"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
       time: "04:00"
       timezone: "Asia/Kolkata"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     rebase-strategy: "disabled"
     commit-message:
@@ -44,3 +122,7 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # ci-workflows callers are pinned by SHA and moved by scripts/repin.ts.
+      # The trailing * also matches reusable-workflow paths under the repository.
+      - dependency-name: "BurdenOff/ci-workflows*"
