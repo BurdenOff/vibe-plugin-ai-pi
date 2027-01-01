@@ -651,7 +651,7 @@ function nodeVersionAtSync(
     timeoutMs: 3000,
   });
   const value =
-    res.exitCode === 0 ? majorMinor(res.stdout.trim() || res.stderr) : null;
+    res.exitCode === 0 ? majorMinor(res.stdout.trim() || res.stderr.trim()) : null;
   syncNodeVersionCache.set(bin, { mtimeMs, value });
   return value;
 }
