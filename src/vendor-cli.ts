@@ -28,7 +28,9 @@
  */
 
 import {
+  accessSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   openSync,
   readFileSync,
@@ -61,7 +63,18 @@ export interface VendorCliEnv {
   env: Record<string, string | undefined>;
   home: string;
   exists: (path: string) => boolean;
+  /**
+   * True only for a regular file the agent may execute. When unset (tests),
+   * `exists` decides. A directory or a non-executable file named like the
+   * CLI earlier on PATH must not win over the real one.
+   */
+  isExecutableFile?: (path: string) => boolean;
   run: Runner;
+  /**
+   * Synchronous runner for the few callers that cannot wait (the launch spec
+   * of `vibe ai run`). Defaults to Bun.spawnSync with a short time limit.
+   */
+  runSync?: (cmd: string[], opts?: { timeoutMs?: number }) => RunResult;
   /** Path of the running executable (the agent's Bun). */
   execPath: string;
   /**
@@ -176,6 +189,50 @@ export const defaultRunner: Runner = async (cmd, opts = {}) => {
   }
 };
 
+/** Run a short command synchronously (the launch spec only, see runSync). */
+export function defaultRunSync(
+  cmd: string[],
+  opts: { timeoutMs?: number } = {},
+): RunResult {
+  try {
+    const proc = Bun.spawnSync(cmd, {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: opts.timeoutMs ?? 3000,
+    });
+    return {
+      exitCode: proc.exitCode,
+      stdout: proc.stdout.toString(),
+      stderr: proc.stderr.toString(),
+    };
+  } catch (err) {
+    return {
+      exitCode: null,
+      stdout: "",
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * True for a regular file the agent may run. On Windows the name decides
+ * (resolveCli only tries PATHEXT names there), so any regular file counts.
+ */
+export function isExecutableRegularFile(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    if (platform === "win32") return true;
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function fileMtimeMs(path: string): number | null {
   try {
     return statSync(path).mtimeMs;
@@ -225,7 +282,9 @@ export function hostEnv(): VendorCliEnv {
     // started with a different HOME would look in the wrong place.
     home: process.env.HOME || process.env.USERPROFILE || homedir(),
     exists: existsSync,
+    isExecutableFile: (path) => isExecutableRegularFile(path, process.platform),
     run: defaultRunner,
+    runSync: defaultRunSync,
     execPath: process.execPath,
     mtimeMs: fileMtimeMs,
     readText: readTextFile,
@@ -239,7 +298,9 @@ export function hostEnv(): VendorCliEnv {
  * agent's PATH: Bun's global bin, npm's per-user prefix, pipx/uv/Claude's
  * `~/.local/bin`, and on Windows npm's `%APPDATA%\npm`.
  */
-export function extraBinDirs(host: VendorCliEnv): string[] {
+export function extraBinDirs(
+  host: Pick<VendorCliEnv, "platform" | "env" | "home">,
+): string[] {
   const dirs: string[] = [];
   const bunInstall = host.env.BUN_INSTALL;
   dirs.push(join(bunInstall || join(host.home, ".bun"), "bin"));
@@ -255,32 +316,87 @@ export function extraBinDirs(host: VendorCliEnv): string[] {
   return dirs;
 }
 
-function candidateNames(command: string, platform: NodeJS.Platform): string[] {
+/** Extensions Bun.spawn can start on Windows (CreateProcess or cmd.exe). */
+const WINDOWS_RUNNABLE = [".exe", ".cmd", ".bat", ".com"];
+
+/**
+ * File names to try for `command`. On Windows only names with an extension
+ * from PATHEXT that Bun.spawn can start: a bare `codex` there is npm's shell
+ * shim for Git Bash, which CreateProcess cannot run.
+ */
+function candidateNames(
+  command: string,
+  platform: NodeJS.Platform,
+  env: Record<string, string | undefined>,
+): string[] {
   if (platform !== "win32") return [command];
-  return [`${command}.exe`, `${command}.cmd`, `${command}.bat`, command];
+  const pathExt = (env.PATHEXT ?? env.PathExt ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => WINDOWS_RUNNABLE.includes(e));
+  // Keep the order that worked before (.exe first) when PATHEXT allows it.
+  const ordered = [".exe", ".cmd", ".bat", ".com"].filter((e) =>
+    pathExt.includes(e),
+  );
+  return ordered.map((e) => `${command}${e}`);
+}
+
+/** The folders of the agent's PATH, read now. */
+function pathDirsOf(host: Pick<VendorCliEnv, "platform" | "env">): string[] {
+  return (host.env.PATH ?? host.env.Path ?? "")
+    .split(host.platform === "win32" ? ";" : delimiter)
+    .filter(Boolean);
+}
+
+/** What the CLI lookup reads from the machine. */
+export type CliLookupEnv = Pick<
+  VendorCliEnv,
+  "platform" | "env" | "home" | "exists" | "isExecutableFile"
+>;
+
+function firstRunnable(
+  command: string,
+  dirs: string[],
+  host: CliLookupEnv,
+): string | null {
+  const runnable = host.isExecutableFile ?? host.exists;
+  for (const dir of dirs) {
+    for (const name of candidateNames(command, host.platform, host.env)) {
+      const full = join(dir, name);
+      if (runnable(full)) return full;
+    }
+  }
+  return null;
 }
 
 /**
  * Find a CLI by absolute path: the current PATH first (read now, not at
- * load time), then the extra bin folders. Null when it is not installed.
+ * load time), then the extra bin folders. Only executable regular files
+ * count, as with Bun.which. Null when it is not installed.
  */
 export function resolveCli(
   command: string,
-  host: VendorCliEnv = hostEnv(),
+  host: CliLookupEnv = hostEnv(),
 ): string | null {
-  const pathDirs = (host.env.PATH ?? host.env.Path ?? "")
-    .split(host.platform === "win32" ? ";" : delimiter)
-    .filter(Boolean);
   // Last: the per-tool cache that @vibecontrols/plugin-sdk/install
   // downloads release binaries into.
   const toolCache = join(host.home, ".boff", "vibecontrols", "tools", command);
-  for (const dir of [...pathDirs, ...extraBinDirs(host), toolCache]) {
-    for (const name of candidateNames(command, host.platform)) {
-      const full = join(dir, name);
-      if (host.exists(full)) return full;
-    }
-  }
-  return null;
+  return firstRunnable(
+    command,
+    [...pathDirsOf(host), ...extraBinDirs(host), toolCache],
+    host,
+  );
+}
+
+/**
+ * Find a command on the agent's PATH only: what `#!/usr/bin/env <command>`
+ * in a script finds when the agent starts it.
+ */
+export function resolveOnPath(
+  command: string,
+  host: CliLookupEnv = hostEnv(),
+): string | null {
+  return firstRunnable(command, pathDirsOf(host), host);
 }
 
 /** How long a failed version check is remembered before it is retried. */
@@ -294,9 +410,16 @@ interface VersionCacheEntry {
 
 const versionCache = new Map<string, VersionCacheEntry>();
 
+/** Sync answers of `node --version`, per binary and modification time. */
+const syncNodeVersionCache = new Map<
+  string,
+  { mtimeMs: number | null; value: [number, number] | null }
+>();
+
 /** Forget cached version checks (after an install, and in tests). */
 export function clearVersionCache(): void {
   versionCache.clear();
+  syncNodeVersionCache.clear();
 }
 
 /**
@@ -369,21 +492,35 @@ export async function commandVersion(
   return entry.value;
 }
 
+function majorMinor(version: string | null): [number, number] | null {
+  const m = /v?(\d+)\.(\d+)/.exec(version ?? "");
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** `[major, minor]` of the Node.js at `bin`, or null when it cannot run. */
+async function nodeVersionAt(
+  bin: string,
+  host: VendorCliEnv,
+): Promise<[number, number] | null> {
+  return majorMinor(await commandVersion([bin], host));
+}
+
 /** Major version of the Node.js on PATH, or null when there is none. */
 export async function nodeMajor(
   host: VendorCliEnv = hostEnv(),
 ): Promise<number | null> {
-  const version = await cliVersion("node", host);
-  const m = /v?(\d+)\./.exec(version ?? "");
-  return m ? Number(m[1]) : null;
+  return (await nodeVersion(host))?.[0] ?? null;
 }
 
-/** `[major, minor]` of the Node.js on PATH, or null when there is none. */
+/**
+ * `[major, minor]` of the Node.js on PATH (the one `#!/usr/bin/env node`
+ * finds), or null when there is none.
+ */
 export async function nodeVersion(
   host: VendorCliEnv = hostEnv(),
 ): Promise<[number, number] | null> {
-  const m = /v?(\d+)\.(\d+)/.exec((await cliVersion("node", host)) ?? "");
-  return m ? [Number(m[1]), Number(m[2])] : null;
+  const bin = resolveOnPath("node", host);
+  return bin ? nodeVersionAt(bin, host) : null;
 }
 
 /** The agent's Bun: `bun` on PATH, else the running executable if it is Bun. */
@@ -415,31 +552,128 @@ export interface CliLaunch {
   viaBun: boolean;
 }
 
+function meetsMinimum(
+  version: [number, number] | null,
+  min: [number, number] = [0, 0],
+): boolean {
+  return (
+    version !== null &&
+    (version[0] > min[0] || (version[0] === min[0] && version[1] >= min[1]))
+  );
+}
+
+/** The Node.js binaries a launch decision looks at. */
+interface NodeCandidates {
+  bin: string;
+  script: string | null;
+  /** The Node.js `#!/usr/bin/env node` finds (PATH only). */
+  onPath: string | null;
+  /** The first Node.js in an extra bin folder that is not on PATH. */
+  elsewhere: string | null;
+}
+
+/** Null when the CLI is not installed; `script` null = run it directly. */
+function nodeCandidates(
+  command: string,
+  host: VendorCliEnv,
+): NodeCandidates | null {
+  const bin = resolveCli(command, host);
+  if (!bin) return null;
+  if (host.platform === "win32") {
+    return { bin, script: null, onPath: null, elsewhere: null };
+  }
+  const script = nodeScriptOf(bin, host);
+  if (!script) return { bin, script: null, onPath: null, elsewhere: null };
+  const onPath = resolveOnPath("node", host);
+  const pathDirs = pathDirsOf(host);
+  const elsewhere = firstRunnable(
+    "node",
+    extraBinDirs(host).filter((d) => !pathDirs.includes(d)),
+    host,
+  );
+  return { bin, script, onPath, elsewhere };
+}
+
+function chooseLaunch(
+  c: NodeCandidates,
+  versions: {
+    onPath: [number, number] | null;
+    elsewhere: [number, number] | null;
+  },
+  host: VendorCliEnv,
+  minNode: [number, number] | undefined,
+): CliLaunch {
+  const direct = { argv: [c.bin], viaBun: false };
+  if (!c.script) return direct;
+  // The script's own `#!/usr/bin/env node` finds this one.
+  if (c.onPath && meetsMinimum(versions.onPath, minNode)) return direct;
+  // A Node.js outside PATH (Homebrew under launchd, ~/.local/bin): the
+  // shebang cannot find it, so start the script with its absolute path.
+  if (c.elsewhere && meetsMinimum(versions.elsewhere, minNode)) {
+    return { argv: [c.elsewhere, c.script], viaBun: false };
+  }
+  const bun = bunBinary(host);
+  return bun ? { argv: [bun, c.script], viaBun: true } : direct;
+}
+
 /**
  * How to run an installed CLI, or null when it is not installed. A CLI that
- * is a Node.js script runs on the agent's Bun when Node.js is missing or
- * older than `minNode` (`[major, minor]`), on Linux and macOS. On Windows the
- * shim Bun installs does that already, so the CLI runs as it is.
+ * is a Node.js script runs directly only when the Node.js on PATH (the one
+ * its `#!` line finds) is at least `minNode` (`[major, minor]`); otherwise on
+ * a new-enough Node.js outside PATH by its absolute path, else on the agent's
+ * Bun (Linux and macOS). On Windows the shim Bun installs does that already,
+ * so the CLI runs as it is.
  */
 export async function cliLaunch(
   command: string,
   host: VendorCliEnv = hostEnv(),
   options: { minNode?: [number, number] } = {},
 ): Promise<CliLaunch | null> {
-  const bin = resolveCli(command, host);
-  if (!bin) return null;
-  const direct = { argv: [bin], viaBun: false };
-  if (host.platform === "win32") return direct;
-  const script = nodeScriptOf(bin, host);
-  if (!script) return direct;
-  const node = await nodeVersion(host);
-  const [minMajor, minMinor] = options.minNode ?? [0, 0];
-  const nodeOk =
-    node !== null &&
-    (node[0] > minMajor || (node[0] === minMajor && node[1] >= minMinor));
-  if (nodeOk) return direct;
-  const bun = bunBinary(host);
-  return bun ? { argv: [bun, script], viaBun: true } : direct;
+  const c = nodeCandidates(command, host);
+  if (!c) return null;
+  const versions = {
+    onPath: c.script && c.onPath ? await nodeVersionAt(c.onPath, host) : null,
+    elsewhere:
+      c.script && c.elsewhere ? await nodeVersionAt(c.elsewhere, host) : null,
+  };
+  return chooseLaunch(c, versions, host, options.minNode);
+}
+
+function nodeVersionAtSync(
+  bin: string,
+  host: VendorCliEnv,
+): [number, number] | null {
+  const mtimeMs = host.mtimeMs?.(bin) ?? null;
+  const cached = syncNodeVersionCache.get(bin);
+  if (cached && mtimeMs !== null && cached.mtimeMs === mtimeMs)
+    return cached.value;
+  const res = (host.runSync ?? defaultRunSync)([bin, "--version"], {
+    timeoutMs: 3000,
+  });
+  const value =
+    res.exitCode === 0 ? majorMinor(res.stdout.trim() || res.stderr) : null;
+  syncNodeVersionCache.set(bin, { mtimeMs, value });
+  return value;
+}
+
+/**
+ * `cliLaunch` for callers that must answer synchronously (the launch spec of
+ * `vibe ai run`). The same decision, including the minimum Node.js version;
+ * `node --version` runs once per binary and is cached until it changes.
+ */
+export function cliLaunchSync(
+  command: string,
+  host: VendorCliEnv = hostEnv(),
+  options: { minNode?: [number, number] } = {},
+): CliLaunch | null {
+  const c = nodeCandidates(command, host);
+  if (!c) return null;
+  const versions = {
+    onPath: c.script && c.onPath ? nodeVersionAtSync(c.onPath, host) : null,
+    elsewhere:
+      c.script && c.elsewhere ? nodeVersionAtSync(c.elsewhere, host) : null,
+  };
+  return chooseLaunch(c, versions, host, options.minNode);
 }
 
 /** Parse the first `major.minor.patch` in a version string. */

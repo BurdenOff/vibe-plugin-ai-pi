@@ -1,5 +1,12 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,6 +14,7 @@ import {
   clearVersionCache,
   cliFailureMessage,
   cliLaunch,
+  cliLaunchSync,
   cliVersion,
   commandVersion,
   defaultRunner,
@@ -14,12 +22,14 @@ import {
   FAILED_VERSION_TTL_MS,
   hostEnv,
   installNpmCli,
+  isExecutableRegularFile,
   nodeMajor,
   nodeScriptOf,
   nodeVersion,
   parseVersion,
   prereqInstallResult,
   resolveCli,
+  resolveOnPath,
   runCliPrompt,
   shortVersion,
   stripAnsi,
@@ -47,6 +57,10 @@ function fakeHost(
     execPath: "/opt/agent/vibe",
     ...overrides,
     run: (cmd) => {
+      calls.push(cmd);
+      return run(cmd);
+    },
+    runSync: (cmd) => {
       calls.push(cmd);
       return run(cmd);
     },
@@ -463,9 +477,17 @@ describe("cliLaunch: Node.js scripts on the agent's Bun", () => {
     expect(
       await cliLaunch("x", scriptHost(null, {}, "\u007fELF\u0002\u0001")),
     ).toEqual({ argv: [BIN], viaBun: false });
+    const winShim = `${BIN}.cmd`;
     expect(
-      (await cliLaunch("x", scriptHost(null, { platform: "win32" })))?.viaBun,
-    ).toBe(false);
+      await cliLaunch(
+        "x",
+        fakeHost([winShim, BUN], undefined, {
+          platform: "win32",
+          realPath: () => SCRIPT,
+          readHead: () => "#!/usr/bin/env node\n",
+        }),
+      ),
+    ).toEqual({ argv: [winShim], viaBun: false });
     const noBun = fakeHost([BIN], undefined, {
       realPath: () => SCRIPT,
       readHead: () => "#!/usr/bin/env node\n",
@@ -574,5 +596,142 @@ describe("version check retry after a timeout (BOFF-33913)", () => {
       timeoutMs: 10_000,
     });
     expect(quick.timedOut).toBeUndefined();
+  });
+});
+
+describe("resolveCli only accepts runnable files (review of PR #9)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vendor-cli-exec-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("skips a directory and a non-executable file earlier on PATH", () => {
+    const a = join(dir, "a");
+    const b = join(dir, "b");
+    const c = join(dir, "c");
+    mkdirSync(join(a, "codex"), { recursive: true });
+    mkdirSync(b, { recursive: true });
+    writeFileSync(join(b, "codex"), "not a program");
+    chmodSync(join(b, "codex"), 0o644);
+    mkdirSync(c, { recursive: true });
+    writeFileSync(join(c, "codex"), "#!/bin/sh\necho ok\n");
+    chmodSync(join(c, "codex"), 0o755);
+    const h = {
+      ...hostEnv(),
+      platform: "linux" as const,
+      env: { PATH: [a, b, c].join(":") },
+      home: join(dir, "home"),
+    };
+    expect(resolveCli("codex", h)).toBe(join(c, "codex"));
+    expect(isExecutableRegularFile(join(a, "codex"), "linux")).toBe(false);
+    expect(isExecutableRegularFile(join(b, "codex"), "linux")).toBe(false);
+    expect(isExecutableRegularFile(join(dir, "missing"), "linux")).toBe(false);
+  });
+
+  it("tries only PATHEXT names Bun can start on Windows, never a bare name", () => {
+    const files = ["/w/codex", "/w/codex.ps1", "/w/codex.cmd"];
+    const h = fakeHost(files, undefined, {
+      platform: "win32",
+      env: { Path: "/w", PATHEXT: ".COM;.EXE;.BAT;.CMD;.PS1" },
+    });
+    expect(resolveCli("codex", h)).toBe(join("/w", "codex.cmd"));
+    expect(
+      resolveCli(
+        "codex",
+        fakeHost(["/w/codex"], undefined, {
+          platform: "win32",
+          env: { Path: "/w" },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("asks isExecutableFile when the host has one", () => {
+    const h = fakeHost(
+      ["/usr/bin/codex", "/home/u/.bun/bin/codex"],
+      undefined,
+      {
+        isExecutableFile: (p) => p === "/home/u/.bun/bin/codex",
+      },
+    );
+    expect(resolveCli("codex", h)).toBe("/home/u/.bun/bin/codex");
+  });
+
+  it("resolveOnPath looks at PATH only", () => {
+    const h = fakeHost(["/opt/homebrew/bin/node"], undefined, {
+      env: { PATH: "/usr/bin:/bin" },
+    });
+    expect(resolveOnPath("node", h)).toBeNull();
+    expect(resolveCli("node", h)).toBe("/opt/homebrew/bin/node");
+  });
+});
+
+describe("Node.js outside PATH (review of PR #9)", () => {
+  const SCRIPT = "/home/u/.bun/install/global/node_modules/x/cli.js";
+  const BIN = "/home/u/.bun/bin/x";
+  const BUN = "/home/u/.bun/bin/bun";
+  const BREW_NODE = "/opt/homebrew/bin/node";
+  const PATH_NODE = "/usr/bin/node";
+
+  /** launchd's PATH: Homebrew's Node.js is installed but not on it. */
+  function launchdHost(nodes: Record<string, string>, withBun = true) {
+    return fakeHost(
+      [BIN, ...(withBun ? [BUN] : []), ...Object.keys(nodes)],
+      (cmd) => {
+        const version = nodes[cmd[0] ?? ""];
+        if (version !== undefined)
+          return { exitCode: 0, stdout: `${version}\n`, stderr: "" };
+        return { exitCode: 0, stdout: "x 1.2.3\n", stderr: "" };
+      },
+      {
+        env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+        realPath: (p) => (p === BIN ? SCRIPT : p),
+        readHead: (p) => (p === SCRIPT ? "#!/usr/bin/env node\n" : null),
+      },
+    );
+  }
+
+  it("starts the script with the absolute Node.js path", async () => {
+    const h = launchdHost({ [BREW_NODE]: "v22.3.0" });
+    const expected = { argv: [BREW_NODE, SCRIPT], viaBun: false };
+    expect(await cliLaunch("x", h, { minNode: [16, 0] })).toEqual(expected);
+    clearVersionCache();
+    expect(cliLaunchSync("x", h, { minNode: [16, 0] })).toEqual(expected);
+  });
+
+  it("uses a new-enough Node.js outside PATH over an old one on PATH", async () => {
+    const h = launchdHost({ [PATH_NODE]: "v14.21.0", [BREW_NODE]: "v22.3.0" });
+    expect(await cliLaunch("x", h, { minNode: [16, 0] })).toEqual({
+      argv: [BREW_NODE, SCRIPT],
+      viaBun: false,
+    });
+  });
+
+  it("falls back to Bun when the Node.js outside PATH is too old", async () => {
+    const h = launchdHost({ [BREW_NODE]: "v14.21.0" });
+    expect(await cliLaunch("x", h, { minNode: [16, 0] })).toEqual({
+      argv: [BUN, SCRIPT],
+      viaBun: true,
+    });
+    clearVersionCache();
+    expect(cliLaunchSync("x", h, { minNode: [16, 0] })).toEqual({
+      argv: [BUN, SCRIPT],
+      viaBun: true,
+    });
+  });
+
+  it("runs the CLI directly when the Node.js on PATH is new enough", () => {
+    const h = launchdHost({ [PATH_NODE]: "v20.1.0" });
+    expect(cliLaunchSync("x", h, { minNode: [16, 0] })).toEqual({
+      argv: [BIN],
+      viaBun: false,
+    });
+  });
+
+  it("checks each Node.js once in the sync path until it changes", () => {
+    clearVersionCache();
+    const h = launchdHost({ [BREW_NODE]: "v22.3.0" });
+    const withMtime = { ...h, mtimeMs: () => 1 };
+    cliLaunchSync("x", withMtime, { minNode: [16, 0] });
+    cliLaunchSync("x", withMtime, { minNode: [16, 0] });
+    expect(h.calls.filter((c) => c[0] === BREW_NODE)).toHaveLength(1);
   });
 });
