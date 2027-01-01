@@ -24,6 +24,10 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+### Prompt privacy
+
+The prompt, including the conversation context, goes to `pi --print` on standard input. It is never part of the command line, so other users of the machine cannot read it in the process list.
+
 ## Upstream
 
 - **Pi (Inflection AI)** — <https://pi.ai/>

@@ -290,9 +290,10 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
-      const args = CLI_ARGS_FN(session.config, fullPrompt);
+      const args = CLI_ARGS_FN(session.config);
       const result = await runCliPrompt([...(await cliCommand()), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
+        stdin: fullPrompt,
         timeoutMs: PROMPT_TIMEOUT_MS,
       });
       const { stdout, stderr, exitCode } = result;
@@ -441,16 +442,16 @@ class ProviderImpl implements AIAgentProvider {
 
 /**
  * `pi --print` runs one prompt and exits; `--no-session` keeps the run from
- * filling pi's session list. `--model` accepts `provider/id`.
+ * filling pi's session list. `--model` accepts `provider/id`. pi reads a
+ * piped stdin as the message.
+ * The prompt goes on stdin (see runCliPrompt), never on the command line,
+ * where every local user could read it in the process list (BOFF-36880).
  */
-export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+export function CLI_ARGS_FN(config: AISessionConfig): string[] {
   return [
     "--print",
     "--no-session",
     ...(config.model ? ["--model", config.model] : []),
-    // "--" ends the options, so a prompt that starts with "-" stays a prompt.
-    "--",
-    prompt,
   ];
 }
 

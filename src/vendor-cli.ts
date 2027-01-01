@@ -123,9 +123,10 @@ interface SpawnedRun extends RunResult {
 }
 
 /**
- * Spawn a command with stdin closed and collect its output without blocking
- * the event loop. A command that outlives `timeoutMs` gets SIGTERM, then
- * SIGKILL after `KILL_GRACE_MS`. Throws only when it cannot be started.
+ * Spawn a command and collect its output without blocking the event loop.
+ * Stdin is closed, or carries exactly the given bytes and then ends. A
+ * command that outlives `timeoutMs` gets SIGTERM, then SIGKILL after
+ * `KILL_GRACE_MS`. Throws only when it cannot be started.
  */
 async function spawnAndCollect(
   cmd: string[],
@@ -133,10 +134,11 @@ async function spawnAndCollect(
     cwd?: string;
     timeoutMs: number;
     env?: Record<string, string | undefined>;
+    stdin?: Uint8Array;
   },
 ): Promise<SpawnedRun> {
   const proc = Bun.spawn(cmd, {
-    stdin: "ignore",
+    stdin: opts.stdin ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
@@ -806,9 +808,15 @@ export interface CliPromptResult {
 }
 
 /**
- * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
- * question (sign-in, "open the browser?") gets end-of-input instead of
- * waiting until the timeout; a run that still hangs is stopped and reported.
+ * Run a one-shot CLI prompt. Stdin is closed, or carries `opts.stdin` and
+ * then ends, so a CLI that stops to ask a question (sign-in, "open the
+ * browser?") gets end-of-input instead of waiting until the timeout; a run
+ * that still hangs is stopped and reported.
+ *
+ * Pass the prompt as `opts.stdin`, never as an element of `cmd`: an argument
+ * is readable by every local user in the process list (`ps`,
+ * `/proc/<pid>/cmdline`) while the run lasts, and from the second message of
+ * a session on the prompt carries the whole conversation (BOFF-36880).
  */
 export async function runCliPrompt(
   cmd: string[],
@@ -816,6 +824,8 @@ export async function runCliPrompt(
     cwd?: string;
     timeoutMs?: number;
     env?: Record<string, string | undefined>;
+    /** Sent as the CLI's complete standard input, as UTF-8. */
+    stdin?: string;
   } = {},
 ): Promise<CliPromptResult> {
   try {
@@ -823,6 +833,9 @@ export async function runCliPrompt(
       timeoutMs: opts.timeoutMs ?? 300_000,
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.stdin !== undefined
+        ? { stdin: new TextEncoder().encode(opts.stdin) }
+        : {}),
     });
   } catch (err) {
     return {
