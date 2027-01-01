@@ -124,8 +124,9 @@ interface SpawnedRun extends RunResult {
 
 /**
  * Spawn a command and collect its output without blocking the event loop.
- * Stdin is closed, or carries exactly the given bytes and then ends. A command that outlives `timeoutMs` gets SIGTERM, then
- * SIGKILL after `KILL_GRACE_MS`. Throws only when it cannot be started.
+ * Stdin is closed, or carries exactly the given bytes and then ends. A
+ * command that outlives `timeoutMs` gets SIGTERM, then SIGKILL after
+ * `KILL_GRACE_MS`. Throws only when it cannot be started.
  */
 async function spawnAndCollect(
   cmd: string[],
